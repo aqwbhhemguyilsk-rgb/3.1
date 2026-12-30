@@ -1,0 +1,371 @@
+name: Build Prebuilt libluna_tgcalls.so (Fast, M159 Prebuilt libwebrtc)
+
+on:
+  workflow_dispatch:
+    inputs:
+      webrtc_prebuilt_url:
+        description: 'Direct URL to prebuilt Android libwebrtc archive (.tar.xz/.tar.gz/.zip) with include/ and arm64-v8a/libwebrtc.a'
+        required: false
+        default: 'https://github.com/crow-misia/libwebrtc-bin/releases/download/159.8154.0.0/libwebrtc-android.tar.xz'
+        type: string
+      tgcalls_repo:
+        description: 'Git repository URL for tgcalls'
+        required: false
+        default: 'https://github.com/TelegramMessenger/tgcalls.git'
+        type: string
+      tgcalls_ref:
+        description: 'tgcalls branch or tag (android-m159 matches WebRTC M159 & modern Telegram iOS/Android)'
+        required: false
+        default: 'android-m159'
+        type: string
+      ndk_version:
+        description: 'Android NDK version (27.x provides Clang 18 for Chromium M159 libc++ headers)'
+        required: false
+        default: '27.2.12479018'
+        type: string
+      android_api:
+        description: 'Android API level for arm64-v8a build'
+        required: false
+        default: '24'
+        type: string
+      jni_class_name:
+        description: 'JNI internal class name for LunaTgCallsEngine'
+        required: false
+        default: 'com/luna/gram/LunaTgCallsEngine'
+        type: string
+      chromium_libcxx_commit:
+        description: 'llvm/libcxx commit from WebRTC DEPS (used only when libwebrtc.a exports std::__Cr)'
+        required: false
+        default: 'def01bd012f56d2fd8f5e2dc75dc28a846ab9cdb'
+        type: string
+      chromium_libcxxabi_commit:
+        description: 'llvm/libcxxabi commit from WebRTC DEPS (used only when libwebrtc.a exports std::__Cr)'
+        required: false
+        default: 'de3f73284c8614bb9408e45d70649f8e7933172e'
+        type: string
+      chromium_buildtools_commit:
+        description: 'chromium/src/buildtools commit for __config_site & __assertion_handler'
+        required: false
+        default: 'a9c58ac990557a29176bbaeef7577b196c38a950'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-tgcalls-prebuilt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      ANDROID_ABI: arm64-v8a
+      RELEASE_TAG: tgcalls-prebuilt
+      ARCHIVE_NAME: libluna_tgcalls-prebuilt.zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install minimal host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            file \
+            git \
+            ninja-build \
+            python3 \
+            tar \
+            unzip \
+            xz-utils \
+            zip
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK, NDK, and CMake 3.22.1
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and CMake
+        env:
+          NDK_VERSION: ${{ inputs.ndk_version }}
+          ANDROID_API: ${{ inputs.android_api }}
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-${ANDROID_API}" "ndk;${NDK_VERSION}" "cmake;3.22.1"
+          NDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/${NDK_VERSION}"
+          CMAKE_BIN="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmake/3.22.1/bin/cmake"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "CMAKE_BIN=$CMAKE_BIN" >> "$GITHUB_ENV"
+          "$CMAKE_BIN" --version
+
+      - name: Download and normalize prebuilt Android libwebrtc (arm64-v8a)
+        env:
+          WEBRTC_PREBUILT_URL: ${{ inputs.webrtc_prebuilt_url }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="$RUNNER_TEMP/libwebrtc_download"
+          OUT_DIR="$RUNNER_TEMP/libwebrtc_prebuilt"
+          rm -rf "$WORK_DIR" "$OUT_DIR"
+          mkdir -p "$WORK_DIR/extracted" "$OUT_DIR/libs/$ANDROID_ABI"
+
+          echo "Downloading prebuilt libwebrtc from: $WEBRTC_PREBUILT_URL"
+          curl -fSL --retry 3 --retry-delay 3 "$WEBRTC_PREBUILT_URL" -o "$WORK_DIR/libwebrtc_archive"
+          ls -lh "$WORK_DIR/libwebrtc_archive"
+
+          python3 - "$WORK_DIR/libwebrtc_archive" "$WORK_DIR/extracted" "$OUT_DIR" "$ANDROID_ABI" <<'PY'
+          import os, shutil, sys, tarfile, zipfile
+
+          archive_path, extract_dir, out_dir, target_abi = sys.argv[1:5]
+
+          if zipfile.is_zipfile(archive_path):
+              with zipfile.ZipFile(archive_path) as zf:
+                  zf.extractall(extract_dir)
+          elif tarfile.is_tarfile(archive_path):
+              with tarfile.open(archive_path, mode='r:*') as tf:
+                  tf.extractall(extract_dir)
+          else:
+              raise SystemExit('webrtc_prebuilt_url must point to a .tar.xz, .tar.gz, .tar, or .zip archive')
+
+          include_candidates = []
+          lib_candidates = []
+          for root, dirs, files in os.walk(extract_dir):
+              base = os.path.basename(root)
+              if base == 'include' and (
+                  os.path.isdir(os.path.join(root, 'api')) or
+                  os.path.isdir(os.path.join(root, 'rtc_base'))
+              ):
+                  include_candidates.append(root)
+              for fname in files:
+                  if fname == 'libwebrtc.a':
+                      lib_candidates.append(os.path.join(root, fname))
+
+          if not include_candidates:
+              raise SystemExit(f'Could not find WebRTC include/ directory (with api/ or rtc_base/) inside {archive_path}')
+          if not lib_candidates:
+              raise SystemExit(f'Could not find libwebrtc.a inside {archive_path} (note: .aar archives only contain Java/JNI .so, not static C++ libwebrtc.a)')
+
+          include_candidates.sort(key=lambda p: (len(p.split(os.sep)), len(p)))
+          src_include = include_candidates[0]
+
+          def abi_score(path):
+              norm = path.replace('\\', '/').lower()
+              if f'/{target_abi.lower()}/' in norm:
+                  return (0, len(norm))
+              if '/arm64/' in norm or 'aarch64' in norm:
+                  return (1, len(norm))
+              return (2, len(norm))
+
+          lib_candidates.sort(key=abi_score)
+          src_lib = lib_candidates[0]
+
+          if abi_score(src_lib)[0] == 2:
+              raise SystemExit(
+                  f'Found libwebrtc.a candidates, but none matched {target_abi}: {lib_candidates}'
+              )
+
+          dst_include = os.path.join(out_dir, 'include')
+          dst_lib = os.path.join(out_dir, 'libs', target_abi, 'libwebrtc.a')
+          os.makedirs(os.path.dirname(dst_lib), exist_ok=True)
+
+          shutil.copytree(src_include, dst_include, symlinks=False)
+          shutil.copy2(src_lib, dst_lib)
+
+          with open(dst_lib, 'rb') as f:
+              magic = f.read(7)
+          if magic == b'!<thin>':
+              raise SystemExit(f'Downloaded {src_lib} is a thin archive and cannot be linked standalone')
+
+          size_mb = os.path.getsize(dst_lib) / (1024 * 1024)
+          print(f'Normalized headers: {src_include} -> {dst_include}')
+          print(f'Normalized library: {src_lib} -> {dst_lib} ({size_mb:.1f} MiB)')
+          PY
+
+          rm -rf "$WORK_DIR"
+
+      - name: Detect libwebrtc libc++ ABI and stage matching Chromium libc++ headers
+        env:
+          LIBCXX_COMMIT: ${{ inputs.chromium_libcxx_commit }}
+          LIBCXXABI_COMMIT: ${{ inputs.chromium_libcxxabi_commit }}
+          BUILDTOOLS_COMMIT: ${{ inputs.chromium_buildtools_commit }}
+        run: |
+          set -euo pipefail
+          WEBRTC_LIB="$RUNNER_TEMP/libwebrtc_prebuilt/libs/$ANDROID_ABI/libwebrtc.a"
+          LIBCXX_DIR="$RUNNER_TEMP/chromium_libcxx"
+          rm -rf "$LIBCXX_DIR"
+
+          USE_CR_LIBCXX=$(python3 - "$WEBRTC_LIB" <<'PY'
+          import sys
+          with open(sys.argv[1], 'rb') as f:
+              data = f.read()
+          has_cr = b'_ZNSt4__Cr' in data
+          has_ndk = b'_ZNSt6__ndk1' in data
+          has_runtime = b'iostream.o' in data or b'string.o' in data
+          print(f'has_cr={has_cr} has_ndk={has_ndk} has_runtime={has_runtime}', file=sys.stderr)
+          print('ON' if (has_cr and not has_ndk) else 'OFF')
+          PY
+          )
+
+          echo "Detected LUNA_USE_CHROMIUM_LIBCXX=$USE_CR_LIBCXX"
+          echo "LUNA_USE_CHROMIUM_LIBCXX=$USE_CR_LIBCXX" >> "$GITHUB_ENV"
+
+          if [ "$USE_CR_LIBCXX" = "ON" ]; then
+            echo "ANDROID_STL_MODE=none" >> "$GITHUB_ENV"
+            mkdir -p "$LIBCXX_DIR/libcxx" "$LIBCXX_DIR/libcxxabi" "$LIBCXX_DIR/config"
+
+            echo "Fetching pinned Chromium libc++ headers ($LIBCXX_COMMIT)..."
+            curl -fSL --retry 3 --retry-delay 2 \
+              "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxx.git/+archive/${LIBCXX_COMMIT}.tar.gz" \
+              -o "$LIBCXX_DIR/libcxx.tar.gz"
+            tar -xzf "$LIBCXX_DIR/libcxx.tar.gz" -C "$LIBCXX_DIR/libcxx" include
+            rm -f "$LIBCXX_DIR/libcxx.tar.gz"
+
+            echo "Fetching pinned Chromium libc++abi headers ($LIBCXXABI_COMMIT)..."
+            curl -fSL --retry 3 --retry-delay 2 \
+              "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxxabi.git/+archive/${LIBCXXABI_COMMIT}.tar.gz" \
+              -o "$LIBCXX_DIR/libcxxabi.tar.gz"
+            tar -xzf "$LIBCXX_DIR/libcxxabi.tar.gz" -C "$LIBCXX_DIR/libcxxabi" include
+            rm -f "$LIBCXX_DIR/libcxxabi.tar.gz"
+
+            echo "Fetching Chromium __config_site & __assertion_handler ($BUILDTOOLS_COMMIT)..."
+            curl -fSL --retry 3 --retry-delay 2 \
+              "https://chromium.googlesource.com/chromium/src/buildtools/+/${BUILDTOOLS_COMMIT}/third_party/libc++/__config_site?format=TEXT" \
+              | base64 -d > "$LIBCXX_DIR/config/__config_site"
+            curl -fSL --retry 3 --retry-delay 2 \
+              "https://chromium.googlesource.com/chromium/src/buildtools/+/${BUILDTOOLS_COMMIT}/third_party/libc++/__assertion_handler?format=TEXT" \
+              | base64 -d > "$LIBCXX_DIR/config/__assertion_handler"
+
+            test -f "$LIBCXX_DIR/libcxx/include/vector"
+            test -f "$LIBCXX_DIR/libcxxabi/include/cxxabi.h"
+            test -s "$LIBCXX_DIR/config/__config_site"
+            test -s "$LIBCXX_DIR/config/__assertion_handler"
+            echo "Staged Chromium libc++ (__Cr) headers cleanly at $LIBCXX_DIR"
+          else
+            echo "ANDROID_STL_MODE=c++_static" >> "$GITHUB_ENV"
+            echo "Using Android NDK c++_static (std::__ndk1)"
+          fi
+
+      - name: Build libluna_tgcalls.so (arm64-v8a) via CMake & NDK
+        env:
+          TGCALLS_REPO: ${{ inputs.tgcalls_repo }}
+          TGCALLS_REF: ${{ inputs.tgcalls_ref }}
+          ANDROID_API: ${{ inputs.android_api }}
+          JNI_CLASS_NAME: ${{ inputs.jni_class_name }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/luna_tgcalls_stage"
+          WEBRTC_DIR="$RUNNER_TEMP/libwebrtc_prebuilt"
+          LIBCXX_DIR="$RUNNER_TEMP/chromium_libcxx"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/third_party" "$STAGE_DIR/build"
+
+          cp android-patches/native/CMakeLists.txt "$STAGE_DIR/CMakeLists.txt"
+          cp android-patches/native/luna_tgcalls_jni.cpp "$STAGE_DIR/luna_tgcalls_jni.cpp"
+
+          echo "Cloning tgcalls ($TGCALLS_REPO @ $TGCALLS_REF)..."
+          git clone --depth 1 --branch "$TGCALLS_REF" "$TGCALLS_REPO" "$STAGE_DIR/third_party/tgcalls"
+          ln -s "$WEBRTC_DIR" "$STAGE_DIR/third_party/libwebrtc"
+
+          CMAKE_EXTRA_ARGS=()
+          if [ "$LUNA_USE_CHROMIUM_LIBCXX" = "ON" ]; then
+            CMAKE_EXTRA_ARGS+=(
+              "-DLUNA_USE_CHROMIUM_LIBCXX=ON"
+              "-DCHROMIUM_LIBCXX_ROOT=$LIBCXX_DIR"
+            )
+          else
+            CMAKE_EXTRA_ARGS+=("-DLUNA_USE_CHROMIUM_LIBCXX=OFF")
+          fi
+
+          "$CMAKE_BIN" \
+            -S "$STAGE_DIR" \
+            -B "$STAGE_DIR/build" \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-${ANDROID_API}" \
+            -DANDROID_STL="$ANDROID_STL_MODE" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLUNA_JNI_CLASS_NAME="$JNI_CLASS_NAME" \
+            -DTGCALLS_ROOT="$STAGE_DIR/third_party/tgcalls" \
+            -DWEBRTC_ROOT="$STAGE_DIR/third_party/libwebrtc" \
+            "${CMAKE_EXTRA_ARGS[@]}"
+
+          "$CMAKE_BIN" --build "$STAGE_DIR/build" --target luna_tgcalls -j"$(nproc)"
+
+          SO_SRC="$STAGE_DIR/build/libluna_tgcalls.so"
+          if [ ! -f "$SO_SRC" ]; then
+            echo "::error::libluna_tgcalls.so was not produced!"
+            exit 1
+          fi
+
+          LLVM_STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          LLVM_NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          if [ -x "$LLVM_NM" ]; then
+            echo "Checking undefined std::__Cr / std::__ndk1 symbols..."
+            if "$LLVM_NM" -u "$SO_SRC" | grep -E "_ZNSt4__Cr|_ZNSt6__ndk1"; then
+              echo "::error::Found unresolved C++ STL symbols in libluna_tgcalls.so!"
+              exit 1
+            fi
+            echo "Verified: zero unresolved std::__Cr / std::__ndk1 symbols."
+          fi
+
+          if [ -x "$LLVM_STRIP" ]; then
+            "$LLVM_STRIP" --strip-unneeded "$SO_SRC"
+          fi
+
+          file "$SO_SRC"
+          python3 - "$SO_SRC" <<'PY'
+          import os, struct, sys
+          path = sys.argv[1]
+          data = open(path, 'rb').read(20)
+          assert data[:4] == b'\x7fELF', 'Not an ELF binary'
+          assert data[4] == 2, 'Expected ELF64'
+          e_type, e_machine = struct.unpack_from('<HH', data, 16)
+          assert e_type == 3, f'Expected ET_DYN shared library (3), got {e_type}'
+          assert e_machine == 183, f'Expected AArch64 (183), got {e_machine}'
+          size_mb = os.path.getsize(path) / (1024 * 1024)
+          print(f'Verified ELF64 AArch64 shared library: {path} ({size_mb:.2f} MiB)')
+          PY
+
+      - name: Package libluna_tgcalls-prebuilt.zip
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/luna_tgcalls_stage"
+          PKG_DIR="$RUNNER_TEMP/tgcalls_pkg"
+          rm -rf "$PKG_DIR" "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}"
+          mkdir -p "$PKG_DIR/${ANDROID_ABI}"
+          cp "$STAGE_DIR/build/libluna_tgcalls.so" "$PKG_DIR/${ANDROID_ABI}/libluna_tgcalls.so"
+          (cd "$PKG_DIR" && zip -r -9 "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}" "${ANDROID_ABI}/libluna_tgcalls.so")
+          ls -lh "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}"
+          unzip -l "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libluna_tgcalls-prebuilt
+          path: ${{ env.ARCHIVE_NAME }}
+          retention-days: 30
+
+      - name: Publish GitHub Release (tgcalls-prebuilt)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: tgcalls-prebuilt
+          body: |
+            Prebuilt Android `arm64-v8a` `libluna_tgcalls.so` for Luna-Gram (`build-apk.yml`).
+
+            - `tgcalls`: `${{ inputs.tgcalls_repo }}` @ `${{ inputs.tgcalls_ref }}`
+            - `libwebrtc`: `${{ inputs.webrtc_prebuilt_url }}`
+            - `STL`: `${{ env.ANDROID_STL_MODE }}` (`LUNA_USE_CHROMIUM_LIBCXX=${{ env.LUNA_USE_CHROMIUM_LIBCXX }}`)
+
+            Set GitHub secret/variable `TGCALLS_PREBUILT_SO_URL` to:
+            `https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}/${{ env.ARCHIVE_NAME }}`
+          files: ${{ env.ARCHIVE_NAME }}
+          make_latest: 'false'
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

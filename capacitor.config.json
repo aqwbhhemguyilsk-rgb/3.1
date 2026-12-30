@@ -1,0 +1,11 @@
+{
+  "appId": "com.luna.gram",
+  "appName": "Luna",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#050507"
+  }
+}

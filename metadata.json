@@ -1,0 +1,6 @@
+{
+  "name": "Telegraphff",
+  "description": "Минималистичный клиент Telegram на базе GramJS с режимом невидимки (Ghost Mode), сохранением удалённых сообщений (Anti-Delete) и историей редактирования (Anti-Edit).",
+  "requestFramePermissions": ["microphone", "camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

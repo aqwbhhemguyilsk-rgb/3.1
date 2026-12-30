@@ -1,0 +1,687 @@
+name: Build Luna-Gram Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Cache npm packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-node-${{ hashFiles('package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Install project dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
+
+      - name: TypeScript check
+        run: npx tsc --noEmit --noUnusedLocals --noUnusedParameters
+
+      - name: Compute app version metadata
+        id: version
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version || '2.1.0'")
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            APP_VER="${GITHUB_REF_NAME#v}"
+          else
+            APP_VER="$PKG_VER"
+          fi
+          RUN_NUM="${GITHUB_RUN_NUMBER:-1}"
+          VERSION_CODE=$((100 + RUN_NUM))
+          echo "app_version=$APP_VER" >> "$GITHUB_OUTPUT"
+          echo "app_version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "Building Luna-Gram v${APP_VER} (versionCode=${VERSION_CODE})"
+
+      - name: Build web app
+        env:
+          VITE_TG_API_ID: ${{ secrets.VITE_TG_API_ID }}
+          VITE_TG_API_HASH: ${{ secrets.VITE_TG_API_HASH }}
+          VITE_APP_VERSION: ${{ steps.version.outputs.app_version }}
+          VITE_APP_VERSION_CODE: ${{ steps.version.outputs.app_version_code }}
+        run: |
+          if [ -z "$VITE_TG_API_ID" ] || [ -z "$VITE_TG_API_HASH" ]; then
+            echo "::error::Не заданы GitHub Secrets: VITE_TG_API_ID и/или VITE_TG_API_HASH. Добавьте их в Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          npm run build
+
+      - name: Cache deterministic signing keystore (fallback)
+        if: ${{ env.HAS_SECRET_KEYSTORE != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: .luna-signing/luna-debug.keystore
+          key: luna-deterministic-debug-keystore-v1
+
+      - name: Install Capacitor and configure Android
+        run: |
+          npm install --no-save --legacy-peer-deps @capacitor/cli@6.1.2 @capacitor/android@6.1.2
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          python3 <<'PY'
+          import re
+          p = 'android/app/src/main/AndroidManifest.xml'
+          txt = open(p, encoding='utf-8').read()
+          perms = [
+              'android.permission.INTERNET',
+              'android.permission.POST_NOTIFICATIONS',
+              'android.permission.VIBRATE',
+              'android.permission.WAKE_LOCK',
+              'android.permission.RECORD_AUDIO',
+              'android.permission.CAMERA',
+              'android.permission.ACCESS_FINE_LOCATION',
+              'android.permission.ACCESS_COARSE_LOCATION',
+              'android.permission.READ_CONTACTS',
+              'android.permission.MODIFY_AUDIO_SETTINGS',
+              'android.permission.FOREGROUND_SERVICE',
+              'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION',
+              'android.permission.FOREGROUND_SERVICE_PHONE_CALL',
+              'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+              'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
+              'android.permission.MANAGE_OWN_CALLS',
+              'android.permission.BLUETOOTH_CONNECT',
+              'android.permission.READ_MEDIA_IMAGES',
+              'android.permission.READ_MEDIA_VIDEO',
+              'android.permission.READ_MEDIA_VISUAL_USER_SELECTED',
+              'android.permission.READ_MEDIA_AUDIO',
+              'android.permission.REQUEST_INSTALL_PACKAGES',
+          ]
+          missing_lines = [
+              f'    <uses-permission android:name="{perm}" />'
+              for perm in perms if perm not in txt
+          ]
+          if 'android.permission.BLUETOOTH"' not in txt:
+              missing_lines.append(
+                  '    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />'
+              )
+          if 'android.permission.READ_EXTERNAL_STORAGE' not in txt:
+              missing_lines.append(
+                  '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />'
+              )
+          if 'android.permission.WRITE_EXTERNAL_STORAGE' not in txt:
+              missing_lines.append(
+                  '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />'
+              )
+          if missing_lines:
+              txt = txt.replace('<application', '\n'.join(missing_lines) + '\n\n    <application', 1)
+          if 'android:windowSoftInputMode=' in txt:
+              txt = re.sub(r'android:windowSoftInputMode="[^"]*"', 'android:windowSoftInputMode="adjustResize"', txt)
+          else:
+              txt = txt.replace('<activity', '<activity\n            android:windowSoftInputMode="adjustResize"', 1)
+          if 'android:allowBackup=' in txt:
+              txt = re.sub(r'android:allowBackup="[^"]*"', 'android:allowBackup="false"', txt)
+          else:
+              txt = txt.replace('<application', '<application\n        android:allowBackup="false"', 1)
+          if 'android:fullBackupContent=' in txt:
+              txt = re.sub(r'android:fullBackupContent="[^"]*"', 'android:fullBackupContent="false"', txt)
+          else:
+              txt = txt.replace('<application', '<application\n        android:fullBackupContent="false"', 1)
+          if '.ScreenCaptureService' not in txt:
+              svc = (
+                  '\n        <service\n'
+                  '            android:name=".ScreenCaptureService"\n'
+                  '            android:enabled="true"\n'
+                  '            android:exported="false"\n'
+                  '            android:foregroundServiceType="phoneCall|microphone|mediaProjection" />\n'
+              )
+              txt = txt.replace('</application>', svc + '    </application>', 1)
+          if '.LunaCallForegroundService' not in txt:
+              call_svc = (
+                  '\n        <service\n'
+                  '            android:name=".LunaCallForegroundService"\n'
+                  '            android:enabled="true"\n'
+                  '            android:exported="false"\n'
+                  '            android:foregroundServiceType="phoneCall|microphone" />\n'
+              )
+              txt = txt.replace('</application>', call_svc + '    </application>', 1)
+          if '.LunaMediaService' not in txt:
+              media_svc = (
+                  '\n        <service\n'
+                  '            android:name=".LunaMediaService"\n'
+                  '            android:enabled="true"\n'
+                  '            android:exported="false"\n'
+                  '            android:foregroundServiceType="mediaPlayback" />\n'
+              )
+              txt = txt.replace('</application>', media_svc + '    </application>', 1)
+          if 'android:scheme="tg"' not in txt:
+              deep_link_filters = (
+                  '\n            <intent-filter>\n'
+                  '                <action android:name="android.intent.action.VIEW" />\n'
+                  '                <category android:name="android.intent.category.DEFAULT" />\n'
+                  '                <category android:name="android.intent.category.BROWSABLE" />\n'
+                  '                <data android:scheme="tg" />\n'
+                  '            </intent-filter>\n'
+                  '            <intent-filter>\n'
+                  '                <action android:name="android.intent.action.VIEW" />\n'
+                  '                <category android:name="android.intent.category.DEFAULT" />\n'
+                  '                <category android:name="android.intent.category.BROWSABLE" />\n'
+                  '                <data android:scheme="https" android:host="t.me" />\n'
+                  '                <data android:scheme="http" android:host="t.me" />\n'
+                  '                <data android:scheme="https" android:host="telegram.me" />\n'
+                  '                <data android:scheme="http" android:host="telegram.me" />\n'
+                  '                <data android:scheme="https" android:host="telegram.dog" />\n'
+                  '            </intent-filter>\n'
+              )
+              txt = txt.replace('</activity>', deep_link_filters + '        </activity>', 1)
+          if 'android:scheme="lunagram"' not in txt:
+              update_filters = (
+                  '\n            <intent-filter>\n'
+                  '                <action android:name="android.intent.action.VIEW" />\n'
+                  '                <category android:name="android.intent.category.DEFAULT" />\n'
+                  '                <category android:name="android.intent.category.BROWSABLE" />\n'
+                  '                <data android:scheme="lunagram" android:host="update" />\n'
+                  '            </intent-filter>\n'
+                  '            <intent-filter>\n'
+                  '                <action android:name="android.intent.action.VIEW" />\n'
+                  '                <category android:name="android.intent.category.DEFAULT" />\n'
+                  '                <data android:scheme="content" android:mimeType="application/vnd.android.package-archive" />\n'
+                  '                <data android:scheme="file" android:mimeType="application/vnd.android.package-archive" />\n'
+                  '            </intent-filter>\n'
+              )
+              txt = txt.replace('</activity>', update_filters + '        </activity>', 1)
+          open(p, 'w', encoding='utf-8').write(txt)
+          PY
+          python3 <<'PY'
+          import glob, os, re
+          matches = glob.glob('android/app/src/main/java/**/MainActivity.java', recursive=True)
+          if not matches:
+              raise SystemExit('MainActivity.java not found')
+          main_path = matches[0]
+          orig = open(main_path, encoding='utf-8').read()
+          pkg_match = re.search(r'^\s*package\s+([^;]+);', orig, re.MULTILINE)
+          if not pkg_match:
+              raise SystemExit('Could not parse package name from MainActivity.java')
+          pkg = pkg_match.group(1)
+          tpl = open('android-patches/MainActivity.java', encoding='utf-8').read()
+          open(main_path, 'w', encoding='utf-8').write(tpl.replace('__PACKAGE__', pkg))
+          svc_tpl = open('android-patches/ScreenCaptureService.java', encoding='utf-8').read()
+          svc_path = os.path.join(os.path.dirname(main_path), 'ScreenCaptureService.java')
+          open(svc_path, 'w', encoding='utf-8').write(svc_tpl.replace('__PACKAGE__', pkg))
+          extra_patches = [
+              'LunaTgCallsEngine.java',
+              'LunaCallForegroundService.java',
+              'LunaTgCallsPlugin.java',
+              'LunaMediaService.java',
+          ]
+          copied = [main_path, svc_path]
+          for patch_name in extra_patches:
+              src_patch = os.path.join('android-patches', patch_name)
+              if os.path.isfile(src_patch):
+                  dst_patch = os.path.join(os.path.dirname(main_path), patch_name)
+                  patch_txt = open(src_patch, encoding='utf-8').read().replace('__PACKAGE__', pkg)
+                  open(dst_patch, 'w', encoding='utf-8').write(patch_txt)
+                  copied.append(dst_patch)
+          print('Patched Android sources:', ', '.join(copied))
+          PY
+          python3 <<'PY'
+          import os, re
+          p = 'android/app/build.gradle'
+          txt = open(p, encoding='utf-8').read()
+
+          # Fix permanent applicationId = "com.luna.gram"
+          if 'applicationId ' in txt:
+              txt = re.sub(r'applicationId\s+["\'][^"\']+["\']', 'applicationId "com.luna.gram"', txt)
+
+          # Inject automatic Gradle version helpers (GITHUB_RUN_NUMBER + GitHub tag / package.json)
+          helpers_marker = '// AUTO_VERSION_HELPERS'
+          helpers_block = """// AUTO_VERSION_HELPERS
+          def readPackageJsonVersion = {
+              def pkgFile = rootProject.file("../package.json")
+              if (pkgFile.exists()) {
+                  try {
+                      def pkg = new groovy.json.JsonSlurper().parseText(pkgFile.getText("UTF-8"))
+                      def ver = pkg?.version?.toString()?.trim()
+                      if (ver) return ver
+                  } catch (Exception ignored) {}
+              }
+              return "1.0.0"
+          }
+
+          def resolveAutoVersionCode = {
+              def raw = System.getenv("GITHUB_RUN_NUMBER")?.trim()
+              if (raw && raw.isInteger() && raw.toInteger() > 0) {
+                  def n = raw.toInteger()
+                  return n >= 100 ? n : (100 + n)
+              }
+              return 101
+          }
+
+          def resolveAutoVersionName = {
+              def ref = System.getenv("GITHUB_REF") ?: ""
+              def refName = System.getenv("GITHUB_REF_NAME")?.trim() ?: ""
+              if (ref.startsWith("refs/tags/v") && refName.length() > 1) {
+                  return refName.substring(1)
+              }
+              def envVer = System.getenv("APP_VERSION_NAME")?.trim()
+              if (envVer) return envVer
+              return readPackageJsonVersion()
+          }
+          // END_AUTO_VERSION_HELPERS
+          """
+          helpers_block = '\n'.join(
+              line[10:] if line.startswith('          ') else line
+              for line in helpers_block.splitlines()
+          ) + '\n'
+
+          if helpers_marker in txt:
+              txt = re.sub(
+                  r'// AUTO_VERSION_HELPERS[\s\S]*?// END_AUTO_VERSION_HELPERS\n?',
+                  helpers_block,
+                  txt,
+              )
+          elif '\nandroid {' in txt:
+              txt = txt.replace('\nandroid {', '\n' + helpers_block + '\nandroid {', 1)
+          else:
+              txt = helpers_block + '\n' + txt
+
+          # Dynamic versionCode from GITHUB_RUN_NUMBER and versionName from GitHub release tag / package.json
+          if re.search(r'^\s*versionCode\s+', txt, re.MULTILINE):
+              txt = re.sub(
+                  r'^(\s*versionCode\s+).*$',
+                  r'\1resolveAutoVersionCode()',
+                  txt,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+          if re.search(r'^\s*versionName\s+', txt, re.MULTILINE):
+              txt = re.sub(
+                  r'^(\s*versionName\s+).*$',
+                  r'\1resolveAutoVersionName()',
+                  txt,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+
+          if 'archivesBaseName' not in txt:
+              marker = 'defaultConfig {'
+              if marker in txt:
+                  txt = txt.replace(
+                      marker,
+                      marker + '\n        setProperty("archivesBaseName", "Luna-Gram")',
+                      1,
+                  )
+
+          if 'abiFilters' not in txt:
+              marker = 'defaultConfig {'
+              if marker in txt:
+                  txt = txt.replace(
+                      marker,
+                      marker + '\n        ndk {\n            abiFilters "arm64-v8a"\n        }',
+                      1,
+                  )
+
+          # Consistent signingConfig (GitHub Secrets keystore with deterministic fallback)
+          signing_block = """
+          signingConfigs {
+              lunaSigning {
+                  def ksPath = System.getenv("LUNA_KEYSTORE_PATH")
+                  if (ksPath && file(ksPath).exists()) {
+                      storeFile file(ksPath)
+                      storePassword System.getenv("LUNA_KEYSTORE_PASSWORD") ?: ""
+                      keyAlias System.getenv("LUNA_KEY_ALIAS") ?: ""
+                      keyPassword System.getenv("LUNA_KEY_PASSWORD") ?: ""
+                  }
+              }
+          }
+          """
+          if 'lunaSigning' not in txt:
+              txt = txt.replace('buildTypes {', signing_block + '\n    buildTypes {', 1)
+              txt = txt.replace(
+                  'buildTypes {\n        release {',
+                  'buildTypes {\n        release {\n            signingConfig signingConfigs.lunaSigning.storeFile != null ? signingConfigs.lunaSigning : signingConfigs.debug',
+                  1,
+              )
+              if 'debug {' in txt:
+                  txt = re.sub(
+                      r'(debug\s*\{)',
+                      r'\1\n            signingConfig signingConfigs.lunaSigning.storeFile != null ? signingConfigs.lunaSigning : signingConfigs.debug',
+                      txt,
+                      count=1,
+                  )
+              else:
+                  txt = txt.replace(
+                      'buildTypes {',
+                      'buildTypes {\n        debug {\n            signingConfig signingConfigs.lunaSigning.storeFile != null ? signingConfigs.lunaSigning : signingConfigs.debug\n        }',
+                      1,
+                  )
+
+          open(p, 'w', encoding='utf-8').write(txt)
+          print('Configured applicationId, dynamic versionCode/versionName, signingConfigs, and archivesBaseName in', p)
+
+          # Ensure FileProvider paths expose Cache/ExternalCache/Downloads for in-app APK install
+          fp_dir = 'android/app/src/main/res/xml'
+          os.makedirs(fp_dir, exist_ok=True)
+          fp_path = os.path.join(fp_dir, 'file_paths.xml')
+          fp_xml = (
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<paths xmlns:android="http://schemas.android.com/apk/res/android">\n'
+              '    <external-path name="my_images" path="." />\n'
+              '    <cache-path name="luna_cache" path="." />\n'
+              '    <external-cache-path name="luna_ext_cache" path="." />\n'
+              '    <files-path name="luna_files" path="." />\n'
+              '    <external-files-path name="luna_ext_files" path="." />\n'
+              '</paths>\n'
+          )
+          open(fp_path, 'w', encoding='utf-8').write(fp_xml)
+          print('Updated FileProvider paths:', fp_path)
+          PY
+          python3 -m pip install --quiet pillow || true
+          python3 <<'PY'
+          import os, re
+          src = 'public/assets/luna-logo.png'
+          fallback_src = 'public/assets/aistudio/photo_5305244815383546919_y_9cefd458.jpg'
+          res_dir = 'android/app/src/main/res'
+          if not os.path.isfile(src) and os.path.isfile(fallback_src):
+              src = fallback_src
+          if not os.path.isfile(src):
+              print('Logo source not found, skipping icon generation:', src)
+          else:
+              try:
+                  from PIL import Image, ImageDraw
+                  im = Image.open(src).convert('RGBA')
+                  w, h = im.size
+                  if w == h:
+                      cropped = im
+                  else:
+                      gray = im.convert('L')
+                      bbox = gray.point(lambda p: 255 if p > 12 else 0).getbbox()
+                      if bbox:
+                          bx0, by0, bx1, by1 = bbox
+                          side = max(bx1 - bx0, by1 - by0) + 12
+                          cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
+                          canvas_sq = Image.new('RGBA', (side, side), (0, 0, 0, 255))
+                          src_box = (max(0, cx - side // 2), max(0, cy - side // 2), min(w, cx - side // 2 + side), min(h, cy - side // 2 + side))
+                          dst_x = max(0, side // 2 - cx)
+                          dst_y = max(0, side // 2 - cy)
+                          canvas_sq.paste(im.crop(src_box), (dst_x, dst_y))
+                          cropped = canvas_sq
+                      else:
+                          side = min(w, h)
+                          cropped = im.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
+
+                  densities = {
+                      'mipmap-mdpi': (48, 108),
+                      'mipmap-hdpi': (72, 162),
+                      'mipmap-xhdpi': (96, 216),
+                      'mipmap-xxhdpi': (144, 324),
+                      'mipmap-xxxhdpi': (192, 432),
+                  }
+                  for folder, (size, fg_size) in densities.items():
+                      out_dir = os.path.join(res_dir, folder)
+                      os.makedirs(out_dir, exist_ok=True)
+                      sq = cropped.resize((size, size), Image.Resampling.LANCZOS)
+                      sq.save(os.path.join(out_dir, 'ic_launcher.png'), 'PNG')
+
+                      rnd = sq.copy()
+                      mask = Image.new('L', (size, size), 0)
+                      ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+                      rnd_out = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+                      rnd_out.paste(rnd, (0, 0), mask)
+                      rnd_out.save(os.path.join(out_dir, 'ic_launcher_round.png'), 'PNG')
+
+                      canvas = Image.new('RGBA', (fg_size, fg_size), (0, 0, 0, 0))
+                      inner = int(fg_size * 0.72)
+                      fg_icon = cropped.resize((inner, inner), Image.Resampling.LANCZOS)
+                      off = (fg_size - inner) // 2
+                      canvas.paste(fg_icon, (off, off), fg_icon)
+                      canvas.save(os.path.join(out_dir, 'ic_launcher_foreground.png'), 'PNG')
+
+                  bg_path = os.path.join(res_dir, 'values', 'ic_launcher_background.xml')
+                  if os.path.isfile(bg_path):
+                      bg_xml = open(bg_path, encoding='utf-8').read()
+                      bg_xml = re.sub(
+                          r'<color name="ic_launcher_background">[^<]*</color>',
+                          '<color name="ic_launcher_background">#000000</color>',
+                          bg_xml,
+                      )
+                      open(bg_path, 'w', encoding='utf-8').write(bg_xml)
+                  print('Generated Android launcher icons from', src)
+              except Exception as exc:
+                  print('Skipping icon generation (Pillow unavailable):', exc)
+          PY
+          npx cap sync android
+          python3 <<'PY'
+          import json, os, sys
+          cfg = json.load(open('capacitor.config.json', encoding='utf-8'))
+          if isinstance(cfg.get('server'), dict) and cfg['server'].get('url'):
+              print('::error::capacitor.config.json contains server.url — APK would depend on a remote server!')
+              sys.exit(1)
+          asset_index = 'android/app/src/main/assets/public/index.html'
+          if not os.path.isfile(asset_index):
+              print(f'::error::Missing bundled web entry point: {asset_index}')
+              sys.exit(1)
+          print('Verified standalone offline bundle:', asset_index)
+          PY
+
+      - name: Configure optional native tgcalls library (libluna_tgcalls.so)
+        env:
+          TGCALLS_PREBUILT_SO_URL: ${{ secrets.TGCALLS_PREBUILT_SO_URL || vars.TGCALLS_PREBUILT_SO_URL }}
+          WEBRTC_ANDROID_PREBUILT_URL: ${{ secrets.WEBRTC_ANDROID_PREBUILT_URL || vars.WEBRTC_ANDROID_PREBUILT_URL }}
+          TGCALLS_SOURCE_REPO: ${{ vars.TGCALLS_SOURCE_REPO || 'https://github.com/TelegramMessenger/tgcalls.git' }}
+          TGCALLS_SOURCE_REF: ${{ vars.TGCALLS_SOURCE_REF || 'master' }}
+          TGCALLS_ABI_FILTERS: ${{ vars.TGCALLS_ABI_FILTERS || 'arm64-v8a' }}
+        run: |
+          if [ -n "$TGCALLS_PREBUILT_SO_URL" ]; then
+            echo "Downloading prebuilt libluna_tgcalls.so..."
+            TMP_SO_DIR="$(mktemp -d)"
+            curl -fsSL "$TGCALLS_PREBUILT_SO_URL" -o "$TMP_SO_DIR/tgcalls_prebuilt"
+            python3 - "$TMP_SO_DIR/tgcalls_prebuilt" "$TMP_SO_DIR/extracted" <<'PY'
+          import os, shutil, sys, tarfile, zipfile
+          archive_path, out_dir = sys.argv[1], sys.argv[2]
+          os.makedirs(out_dir, exist_ok=True)
+          if zipfile.is_zipfile(archive_path):
+              with zipfile.ZipFile(archive_path) as zf:
+                  zf.extractall(out_dir)
+          elif tarfile.is_tarfile(archive_path):
+              with tarfile.open(archive_path) as tf:
+                  tf.extractall(out_dir)
+          else:
+              raise SystemExit('TGCALLS_PREBUILT_SO_URL must point to a .zip or .tar.* archive')
+          found = 0
+          known_abis = {'arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'}
+          for root, _, files in os.walk(out_dir):
+              for name in files:
+                  if name == 'libluna_tgcalls.so':
+                      src = os.path.join(root, name)
+                      parent = os.path.basename(root)
+                      abi = parent if parent in known_abis else 'arm64-v8a'
+                      dst_dir = os.path.join('android/app/src/main/jniLibs', abi)
+                      os.makedirs(dst_dir, exist_ok=True)
+                      shutil.copy2(src, os.path.join(dst_dir, name))
+                      print(f'Installed {src} -> {dst_dir}/{name}')
+                      found += 1
+          if found == 0:
+              raise SystemExit('No libluna_tgcalls.so found inside TGCALLS_PREBUILT_SO_URL archive')
+          PY
+            rm -rf "$TMP_SO_DIR"
+          elif [ -n "$WEBRTC_ANDROID_PREBUILT_URL" ]; then
+            echo "Preparing native CMake build for libluna_tgcalls.so..."
+            mkdir -p android/app/src/main/cpp/third_party
+            cp android-patches/native/CMakeLists.txt android/app/src/main/cpp/CMakeLists.txt
+            cp android-patches/native/luna_tgcalls_jni.cpp android/app/src/main/cpp/luna_tgcalls_jni.cpp
+            rm -rf android/app/src/main/cpp/third_party/tgcalls
+            git clone --depth 1 --branch "$TGCALLS_SOURCE_REF" "$TGCALLS_SOURCE_REPO" android/app/src/main/cpp/third_party/tgcalls
+            TMP_WR="$(mktemp -d)"
+            curl -fsSL "$WEBRTC_ANDROID_PREBUILT_URL" -o "$TMP_WR/libwebrtc_android"
+            python3 - "$TMP_WR/libwebrtc_android" "android/app/src/main/cpp/third_party/libwebrtc" <<'PY'
+          import os, shutil, sys, tarfile, zipfile
+          archive_path, dst_root = sys.argv[1], sys.argv[2]
+          tmp_ext = archive_path + '_ext'
+          os.makedirs(tmp_ext, exist_ok=True)
+          if zipfile.is_zipfile(archive_path):
+              with zipfile.ZipFile(archive_path) as zf:
+                  zf.extractall(tmp_ext)
+          elif tarfile.is_tarfile(archive_path):
+              with tarfile.open(archive_path) as tf:
+                  tf.extractall(tmp_ext)
+          else:
+              raise SystemExit('WEBRTC_ANDROID_PREBUILT_URL must point to a .zip or .tar.* archive')
+          chosen = tmp_ext
+          entries = [e for e in os.listdir(tmp_ext) if not e.startswith('.')]
+          if len(entries) == 1 and os.path.isdir(os.path.join(tmp_ext, entries[0])):
+              chosen = os.path.join(tmp_ext, entries[0])
+          if os.path.exists(dst_root):
+              shutil.rmtree(dst_root)
+          shutil.copytree(chosen, dst_root)
+          if not os.path.isdir(os.path.join(dst_root, 'include')):
+              raise SystemExit(f'Extracted libwebrtc archive is missing include/ directory at {dst_root}')
+          if not os.path.isdir(os.path.join(dst_root, 'libs')):
+              raise SystemExit(f'Extracted libwebrtc archive is missing libs/<abi>/libwebrtc.a directory at {dst_root}')
+          PY
+            rm -rf "$TMP_WR"
+            python3 - "$TGCALLS_ABI_FILTERS" <<'PY'
+          import glob, re, sys
+          abis = [a.strip() for a in sys.argv[1].split(',') if a.strip()]
+          if not abis:
+              abis = ['arm64-v8a']
+          matches = glob.glob('android/app/src/main/java/**/MainActivity.java', recursive=True)
+          if not matches:
+              raise SystemExit('MainActivity.java not found for JNI class name detection')
+          main_txt = open(matches[0], encoding='utf-8').read()
+          pkg_m = re.search(r'^\s*package\s+([^;]+);', main_txt, re.MULTILINE)
+          if not pkg_m:
+              raise SystemExit('Could not parse package name from MainActivity.java')
+          jni_cls = pkg_m.group(1).strip().replace('.', '/') + '/LunaTgCallsEngine'
+          abi_list = ', '.join(f'"{a}"' for a in abis)
+          gradle_path = 'android/app/build.gradle'
+          gtxt = open(gradle_path, encoding='utf-8').read()
+          if '// LUNA_TGCALLS_CMAKE' not in gtxt:
+              if 'abiFilters' in gtxt:
+                  gtxt = re.sub(r'abiFilters\s+[^\n]+', f'abiFilters {abi_list}', gtxt, count=1)
+              ndk_snippet = '' if 'abiFilters' in gtxt else (
+                  '        ndk {\n'
+                  f'            abiFilters {abi_list}\n'
+                  '        }\n'
+              )
+              dc_block = (
+                  '\n        // LUNA_TGCALLS_CMAKE\n'
+                  + ndk_snippet
+                  + '        externalNativeBuild {\n'
+                  '            cmake {\n'
+                  '                cppFlags "-std=c++20"\n'
+                  f'                arguments "-DANDROID_STL=c++_static", "-DLUNA_JNI_CLASS_NAME={jni_cls}"\n'
+                  '            }\n'
+                  '        }\n'
+              )
+              gtxt = gtxt.replace('defaultConfig {', 'defaultConfig {' + dc_block, 1)
+              ext_block = (
+                  '    externalNativeBuild {\n'
+                  '        cmake {\n'
+                  '            path "src/main/cpp/CMakeLists.txt"\n'
+                  '            version "3.22.1"\n'
+                  '        }\n'
+                  '    }\n\n'
+              )
+              gtxt = gtxt.replace('buildTypes {', ext_block + '    buildTypes {', 1)
+              open(gradle_path, 'w', encoding='utf-8').write(gtxt)
+          print(f'Enabled native CMake build for {jni_cls} ({abi_list})')
+          PY
+          else
+            echo "::notice::Native libluna_tgcalls.so is not configured (set TGCALLS_PREBUILT_SO_URL or WEBRTC_ANDROID_PREBUILT_URL in GitHub Actions to bundle native tgcalls). Building APK without native calling library."
+          fi
+
+      - name: Prepare signing keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > android/app/luna-release.jks
+            echo "ks_path=$(pwd)/android/app/luna-release.jks" >> "$GITHUB_OUTPUT"
+            echo "ks_pass=$KEYSTORE_PASSWORD" >> "$GITHUB_OUTPUT"
+            echo "key_alias=$KEY_ALIAS" >> "$GITHUB_OUTPUT"
+            echo "key_pass=$KEY_PASSWORD" >> "$GITHUB_OUTPUT"
+            echo "Using production keystore from GitHub Secrets"
+          else
+            mkdir -p .luna-signing
+            if [ ! -f .luna-signing/luna-debug.keystore ]; then
+              keytool -genkeypair -v \
+                -keystore .luna-signing/luna-debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Luna Gram,O=Luna,C=RU"
+              echo "Generated cached deterministic debug keystore"
+            else
+              echo "Reusing cached deterministic debug keystore"
+            fi
+            echo "ks_path=$(pwd)/.luna-signing/luna-debug.keystore" >> "$GITHUB_OUTPUT"
+            echo "ks_pass=android" >> "$GITHUB_OUTPUT"
+            echo "key_alias=androiddebugkey" >> "$GITHUB_OUTPUT"
+            echo "key_pass=android" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Debug APK
+        env:
+          GITHUB_RUN_NUMBER: ${{ steps.version.outputs.app_version_code }}
+          APP_VERSION_NAME: ${{ steps.version.outputs.app_version }}
+          LUNA_KEYSTORE_PATH: ${{ steps.keystore.outputs.ks_path }}
+          LUNA_KEYSTORE_PASSWORD: ${{ steps.keystore.outputs.ks_pass }}
+          LUNA_KEY_ALIAS: ${{ steps.keystore.outputs.key_alias }}
+          LUNA_KEY_PASSWORD: ${{ steps.keystore.outputs.key_pass }}
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/Luna-Gram-debug.apk app/build/outputs/apk/debug/Luna-Gram.apk 2>/dev/null || \
+            cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/Luna-Gram.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Luna-Gram
+          path: android/app/build/outputs/apk/debug/Luna-Gram.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: android/app/build/outputs/apk/debug/Luna-Gram.apk
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
