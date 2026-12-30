@@ -9,9 +9,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-apk:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
@@ -405,7 +409,7 @@ jobs:
           open(fp_path, 'w', encoding='utf-8').write(fp_xml)
           print('Updated FileProvider paths:', fp_path)
           PY
-          python3 -m pip install --quiet pillow || true
+          python3 -m pip install --quiet --break-system-packages pillow || true
           python3 <<'PY'
           import os, re
           src = 'public/assets/luna-logo.png'
