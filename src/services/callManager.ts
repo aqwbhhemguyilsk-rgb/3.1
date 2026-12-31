@@ -48,18 +48,42 @@ const CONNECT_TIMEOUT_MS = 30_000;
 export const NOT_LUNA_USER_MESSAGE =
   'Этот пользователь не использует клиент Luna. Звонки доступны только между пользователями Luna';
 
-// Only 10.0.0 uses direct ExternalSignalingConnection (raw+ack) without dcSCTP framing;
+// 10.0.0 uses direct ExternalSignalingConnection (raw+ack) without dcSCTP framing,
+// bridged in pure TypeScript to browser WebRTC (src/services/p2p/tgCallsSignaling.ts).
 // 11.0.0+ requires SignalingSctpConnection which browsers cannot speak directly.
 const WEB_CALLS_LIBRARY_VERSIONS: readonly string[] = ['10.0.0'];
 
-function resolveCallProtocol(): Api.PhoneCallProtocol {
+const TG_CALLS_COMPAT_MAX_LAYER = 92;
+
+function resolveCallProtocol(maxLayer = TG_CALLS_MAX_LAYER): Api.PhoneCallProtocol {
   return new Api.PhoneCallProtocol({
     udpP2p: true,
     udpReflector: true,
     minLayer: TG_CALLS_MIN_LAYER,
-    maxLayer: TG_CALLS_MAX_LAYER,
+    maxLayer,
     libraryVersions: [...WEB_CALLS_LIBRARY_VERSIONS],
   });
+}
+
+function getRpcErrorMessage(err: unknown): string {
+  if (err && typeof err === 'object' && 'errorMessage' in err) {
+    return String((err as {errorMessage?: unknown}).errorMessage ?? '');
+  }
+  return err instanceof Error ? err.message : String(err ?? '');
+}
+
+async function invokeWithProtocolLayerFallback<T>(
+  run: (protocol: Api.PhoneCallProtocol) => Promise<T>
+): Promise<T> {
+  try {
+    return await run(resolveCallProtocol(TG_CALLS_MAX_LAYER));
+  } catch (err) {
+    const code = getRpcErrorMessage(err);
+    if (/CALL_PROTOCOL_LAYER_INVALID/i.test(code)) {
+      return await run(resolveCallProtocol(TG_CALLS_COMPAT_MAX_LAYER));
+    }
+    throw err;
+  }
 }
 
 function selectNegotiatedWebCallVersion(
@@ -131,8 +155,13 @@ function humanizeRpcCallError(
   if (/CALL_ALREADY_ACCEPTED|PHONE_CALL_ALREADY_ACCEPTED/i.test(msg)) {
     return 'Звонок уже принят на другом устройстве.';
   }
-  if (/CALL_PROTOCOL_(FLAGS|LAYER|COMPAT_LAYER)_INVALID/i.test(msg)) {
-    return 'Ошибка протокола звонка.';
+  const protocolMatch = msg.match(/CALL_PROTOCOL_(FLAGS|LAYER|COMPAT_LAYER)_INVALID/i);
+  if (protocolMatch) {
+    const code = protocolMatch[0].toUpperCase();
+    if (code === 'CALL_PROTOCOL_COMPAT_LAYER_INVALID') {
+      return 'Несовместимый слой протокола звонка (CALL_PROTOCOL_COMPAT_LAYER_INVALID). Облегчённый мост поддерживает tgcalls 10.0.0 (P2P WebRTC).';
+    }
+    return `Ошибка протокола звонка (${code}).`;
   }
   if (/CALL_G_B_INVALID|CALL_G_A_HASH_INVALID|DH g_a hash mismatch|DH key fingerprint mismatch/i.test(msg)) {
     return 'Ошибка шифрования звонка. Попробуйте перезвонить.';
@@ -894,13 +923,14 @@ class CallManager {
         this.stopRingtone();
         this.emit({status: 'connecting', error: null, notLunaUser: false});
 
-        const protocol = resolveCallProtocol();
-        const confirmed = await telegramService.confirmPhoneCall(
-          this.inputPhoneCall,
-          this.dhState.gABytes,
-          keyFingerprint,
-          protocol,
-          this.callOwnerUserId
+        const confirmed = await invokeWithProtocolLayerFallback((protocol) =>
+          telegramService.confirmPhoneCall(
+            this.inputPhoneCall!,
+            this.dhState!.gABytes,
+            keyFingerprint,
+            protocol,
+            this.callOwnerUserId
+          )
         );
         if (gen !== this.callGeneration || this.activeCallId !== callId) return;
 
@@ -1062,13 +1092,14 @@ class CallManager {
       if (gen !== this.callGeneration) return;
       this.dhState = dh;
 
-      const protocol = resolveCallProtocol();
-      const res = await telegramService.requestPhoneCall(
-        peerId,
-        randomInt32(),
-        dh.gAHash,
-        protocol,
-        withVideo
+      const res = await invokeWithProtocolLayerFallback((protocol) =>
+        telegramService.requestPhoneCall(
+          peerId,
+          randomInt32(),
+          dh.gAHash,
+          protocol,
+          withVideo
+        )
       );
       if (gen !== this.callGeneration) {
         const pcObj = res.phoneCall;
@@ -1227,16 +1258,17 @@ class CallManager {
       if (gen !== this.callGeneration || this.activeCallId !== callId) return;
       this.dhState = dh;
 
-      const protocol = resolveCallProtocol();
       let acceptedRes: Api.phone.PhoneCall | null = null;
       let currentDh = dh;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          acceptedRes = await telegramService.acceptPhoneCall(
-            inputPeer,
-            Buffer.from(currentDh.gABytes),
-            protocol,
-            this.callOwnerUserId
+          acceptedRes = await invokeWithProtocolLayerFallback((protocol) =>
+            telegramService.acceptPhoneCall(
+              inputPeer,
+              Buffer.from(currentDh.gABytes),
+              protocol,
+              this.callOwnerUserId
+            )
           );
           break;
         } catch (acceptErr) {
@@ -1374,15 +1406,16 @@ class CallManager {
         : [];
     const webVersion = selectNegotiatedWebCallVersion(phoneCall.protocol);
     if (peerVersions.length > 0 && !peerVersions.includes(webVersion)) {
+      const peerList = peerVersions.slice(0, 6).join(', ');
       this.emit({
         engineMode: 'unavailable',
         verificationEmojis,
-        notLunaUser: true,
+        notLunaUser: false,
       });
       this.discardCallWithReason(
         new Api.PhoneCallDiscardReasonHangup(),
-        NOT_LUNA_USER_MESSAGE,
-        true
+        `Клиент собеседника не поддерживает tgcalls ${webVersion} (поддерживаемые: ${peerList}).`,
+        false
       );
       return;
     }

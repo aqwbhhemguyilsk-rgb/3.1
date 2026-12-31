@@ -1,0 +1,1367 @@
+Дай полный код звонков и всё, что с ними связано, как они работают, какой протокол и т.д., для того, чтобы объяснить нейросети.
+Gemini Helium
+Ran for 1m 57s
+
+Worked for 1m 56s
+Ниже — полное техническое описание архитектуры и протокола звонков Luna (в формате, удобном для передачи другой нейросети) и полный исходный код основных модулей (часть 1).
+Важно по объёму: весь код звонков занимает 8 отдельных файлов (~6 253 строки, ~226 КБ) плюс фрагменты в telegramClient.ts и types/telegram.ts. В одно сообщение без обрезки всё не помещается, поэтому здесь приведены:
+полное описание архитектуры, протокола, криптографии и взаимодействия всех модулей;
+полный код без сокращений: lunaCallSignal.ts, типы из types/telegram.ts, callCrypto.ts, callVerificationEmojis.ts, p2p/byteBuf.ts, nativeTgCalls.ts, и все методы/обработчики звонков из telegramClient.ts.
+Если нужен построчный полный код трёх крупных файлов — напиши, и я выведу их отдельными сообщениями без сокращений:
+Часть 2: src/services/callManager.ts (1 594 строки, ~52 КБ)
+Часть 3: src/services/webCallEngine.ts (2 088 строк, ~71 КБ)
+Часть 4: src/components/CallOverlay.tsx (1 451 строка, ~58 КБ)
+1. Общая архитектура и протокол звонков Luna
+Звонки в клиенте Luna — гибридная система:
+Рукопожатие, сигналинг и шифрование (E2EE) — официальный протокол Telegram MTProto Phone Calls через teleproto (messages.getDhConfig, phone.requestCall, phone.receivedCall, phone.acceptCall, phone.confirmCall, phone.discardCall, phone.sendSignalingData + апдейты UpdatePhoneCall, UpdatePhoneCallSignalingData).
+Медиа-транспорт (голос, видео, демонстрация экрана) — браузерный WebRTC (RTCPeerConnection) в src/services/webCallEngine.ts (не нативный C++ tgcalls).
+Нативный Android-мост (LunaTgCalls) — в src/services/nativeTgCalls.ts описан контракт Capacitor-плагина (реализация на Kotlin/C++ находится вне этого JS/TS-репозитория). В текущем веб/APK-коде медиа всегда идёт через WebCallEngine, а nativeTgCalls используется на Android для аудиосессии, маршрутизации динамик/разговорный (setAudioRoute), setMuted, foreground-уведомления и очистки аудиосессии (prepareAudioSession / updateAudioSessionState / releaseAudioSession).
+Совместимость: только Luna ↔ Luna.
+В PhoneCallProtocol передаётся строго WEB_CALLS_LIBRARY_VERSIONS = ['10.0.0'] (minLayer: 65, maxLayer: 93, udpP2p: true, udpReflector: true).
+Версия 10.0.0 выбрана потому, что использует прямой ExternalSignalingConnection (V1 raw+ack фрейминг) без dcSCTP (11.0.0+ требует SignalingSctpConnection, который браузер напрямую не поддерживает).
+Если собеседник присылает сообщения официального tgcalls (InitialSetup, NegotiateChannels, Candidates) или не поддерживает '10.0.0', звонок завершается ошибкой NOT_LUNA_USER_MESSAGE («Этот пользователь не использует клиент Luna. Звонки доступны только между пользователями Luna»).
+Legacy DM-сигналинг полностью отключён: src/utils/lunaCallSignal.ts оставлен только для распознавания/фильтрации старых служебных префиксов __LUNA_CALL_V1__: и LUNA_CALL_V1:, а telegramService.sendLunaCallSignal() всегда возвращает null и ничего в чаты не отправляет.
+Карта файлов
+Файл	Строк	Назначение
+src/utils/lunaCallSignal.ts	30	Префиксы отключённого legacy DM-сигналинга
+src/types/telegram.ts (451–493)	43	Типы CallStatus, VideoSource, CallState, PhoneCallActionInfo
+src/services/callCrypto.ts	410	DH 2048-бит, валидация p/g/Миллер–Рабин, keyFingerprint, индексы 4 эмодзи
+src/data/callVerificationEmojis.ts	72	Официальная таблица 333 эмодзи Telegram (EncryptionKeyEmojifier.java)
+src/services/p2p/byteBuf.ts	186	Вспомогательный ByteBuf, CRC32C и браузерный gzip (CompressionStream)
+src/services/nativeTgCalls.ts	430	Контракт и обёртка Capacitor-плагина LunaTgCalls
+src/services/telegramClient.ts (выборочно)	~260	MTProto RPC, подписки на UpdatePhoneCall*, formatPhoneCallMessage
+src/services/callManager.ts	1 594	Машина состояний звонка, DH-хендшейк, таймауты, рингтоны, координация движка
+src/services/webCallEngine.ts	2 088	TelegramSignalingCipher (AES-256-CTR) + WebRTC (RTCPeerConnection, видео, экран, статистика)
+src/components/CallOverlay.tsx	1 451	Полноэкранный UI звонка, свёрнутое PiP-окно, zoom/pan видео, эмодзи, кнопки
+2. Пошаговый поток звонка (MTProto + WebRTC)
+А. Установка соединения и E2EE-ключ (Diffie-Hellman 2048-бит)
+Параметры DH: messages.getDhConfig(version: 0, randomLength: 256) возвращает p (256 байт), g (из {2,3,4,5,6,7}) и random.
+Валидация параметров (validateDhConfigParams):
+Длина p ровно 256 байт, g ∈ {2..7}, 2^2047 < p < 2^2048, p нечётное;
+проверка квадратичного вычета по g (по правилам core.telegram.org/api/end-to-end);
+тест простоты Миллера–Рабина для p и (p - 1) / 2 (с кэшем по pHex:g).
+Инициатор (Caller):
+Генерирует секрет a = 256 случайных байт XOR serverRandom.
+Вычисляет g_a = g^a mod p (ровно 256 байт BE) и g_a_hash = SHA-256(g_a).
+Вызывает phone.requestCall(userId, randomId, gAHash, protocol, video).
+Получатель (Callee):
+Получает UpdatePhoneCall (PhoneCallRequested), отправляет phone.receivedCall(peer).
+При ответе генерирует свою пару (b, g_b) и вызывает phone.acceptCall(peer, g_b, protocol).
+Подтверждение (Caller):
+Получает PhoneCallAccepted с g_b.
+Проверяет безопасность g_b (2^(2048-64) <= g_b <= p - 2^(2048-64)).
+Вычисляет общий ключ authKey = g_b^a mod p (256 байт).
+Вычисляет keyFingerprint = int64_LE(SHA-1(authKey)[12..19]).
+Вызывает phone.confirmCall(peer, g_a, keyFingerprint, protocol).
+Проверка у получателя (Callee):
+Получает PhoneCall с g_a, keyFingerprint, connections.
+Проверяет SHA-256(g_a) == g_a_hash, безопасность g_a, вычисляет authKey = g_a^b mod p и сверяет keyFingerprint.
+Критическое правило: получатель (polite) никогда не обрабатывает эхо PhoneCallAccepted и не вызывает confirmCall.
+4 эмодзи верификации E2EE:
+digest = SHA-256(authKey[256] || g_a[256]).
+4 последовательных uint64 BE, каждое по маске 0x7fffffffffffffff, % 333 → индексы в TELEGRAM_CALL_VERIFICATION_EMOJIS.
+Б. Шифрование сигналинга (TelegramSignalingCipher в webCallEngine.ts)
+Полностью совместимо с EncryptedConnection::Type::Signaling:
+Направление ключа: для исходящих x = (isOutgoing ? 0 : 8) + 128, для входящих x инвертируется.
+msgKey = SHA-256(authKey[88+x .. 88+x+32] || plaintext)[8..24] (16 байт).
+sha256a = SHA-256(msgKey || authKey[x .. x+36]), sha256b = SHA-256(authKey[40+x .. 40+x+36] || msgKey).
+key = sha256a[0..8] || sha256b[8..24] || sha256a[24..32] (32 байта AES-256).
+iv = sha256b[0..4] || sha256a[8..16] || sha256b[24..28] (16 байт CTR counter).
+Формат пакета: [msgKey(16)] || AES-256-CTR(plaintext).
+Фрейминг V1 (version === '10.0.0'):
+Пользовательские JSON-сообщения: [seq | K_REQUIRES_ACK_BIT(0x40000000)][K_CUSTOM_ID(0x7f)][len(4 BE)][JSON].
+Служебные пакеты ACK / пустые: [seq][K_EMPTY_ID(0xfe)]([ackedSeq][K_ACK_ID(0xff)])*.
+Повтор неподтверждённых пакетов каждые 1800ms; окно дедупликации K_KEEP_INCOMING_COUNTERS = 64.
+Фрейминг V2 (version !== '10.0.0'): [seq(4 BE)][gzip(JSON)] (через pako), при текущей фиксации '10.0.0' не используется.
+В. WebRTC медиа-движок (WebCallEngine)
+ICE-серверы: берутся STUN и не-reflector TURN из Telegram PhoneConnectionWebrtc (серверы с conn.turn && conn.username === 'reflector' пропускаются, т. к. браузер не умеет добавлять 16-байтный peerTag-префикс) + обязательные публичные STUN-фолбэки (stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478 и др.).
+Двойной канал сигналинга:
+через зашифрованный MTProto phone.sendSignalingData (первоначальное SDP offer/answer, ICE-кандидаты, резерв);
+через упорядоченный RTCDataChannel('luna-media', {ordered: true}) для быстрого обмена состоянием медиа и ре-негоциацией.
+Передача экрана на Android APK: через нативный мост window.LunaScreenShare (отрисовка JPEG-кадров на <canvas> и захват потока).
+Glare / Perfect Negotiation: получатель (callee) — polite; при коллизии офферов делает rollback.
+Восстановление соединения и качество: при обрыве выполняется tryIceRestart(), при недоступности переключения — завершение с ошибкой; качество оценивается в signalBars (1..4).
+Г. Таймауты, рингтоны, UI и история
+Таймауты в callManager.ts: RING_TIMEOUT_MS = 45_000, CONNECT_TIMEOUT_MS = 30_000.
+Исходящий гудок генерируется в памяти функцией buildRingbackWavUrl() (WAV) с резервом на Web Audio API.
+CallOverlay.tsx рендерится через ReactDOM.createPortal(..., document.body) и поддерживает полноэкранный режим, свёрнутое PiP-окно, переключение/поворот камеры, демонстрацию экрана, микрофон, динамик, 4 эмодзи E2EE и индикатор качества сигнала.
+История вызовов в ленте сообщений форматируется функцией formatPhoneCallMessage в telegramClient.ts.
+3. Полный исходный код (Часть 1)
+src/utils/lunaCallSignal.ts
+Ts
+export const LUNA_CALL_SIGNAL_PREFIX = '__LUNA_CALL_V1__:';
+export const LUNA_CALL_SIGNAL_PREFIX_PLAIN = 'LUNA_CALL_V1:';
+
+const LUNA_CALL_PREFIXES = [
+  LUNA_CALL_SIGNAL_PREFIX,
+  LUNA_CALL_SIGNAL_PREFIX_PLAIN,
+] as const;
+
+export function isLunaCallSignalText(text: string | null | undefined): boolean {
+  if (!text) return false;
+  const trimmed = text.trimStart();
+  for (const prefix of LUNA_CALL_PREFIXES) {
+    if (trimmed.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+export function stripLunaCallSignalPrefix(
+  text: string | null | undefined
+): string | null {
+  if (!text) return null;
+  const trimmed = text.trimStart();
+  for (const prefix of LUNA_CALL_PREFIXES) {
+    if (trimmed.startsWith(prefix)) {
+      return trimmed.slice(prefix.length);
+    }
+  }
+  return null;
+}
+src/types/telegram.ts (строки 451–493)
+Ts
+export type CallStatus =
+  | 'idle'
+  | 'requesting'
+  | 'ringing'
+  | 'incoming'
+  | 'connecting'
+  | 'connected'
+  | 'failed'
+  | 'ended';
+
+export type VideoSource = 'none' | 'front' | 'back' | 'screen';
+
+export interface CallState {
+  status: CallStatus;
+  peerId: string;
+  peerName: string;
+  isIncoming: boolean;
+  muted: boolean;
+  speakerOn: boolean;
+  isCameraOn: boolean;
+  videoSource: VideoSource;
+  remoteVideoSource: VideoSource;
+  facingMode: 'user' | 'environment';
+  remoteVideoEnabled: boolean;
+  remoteMuted: boolean;
+  cameraBusy: boolean;
+  startedAt: number | null; // unix ms
+  error: string | null;
+  notLunaUser?: boolean;
+  verificationEmojis?: [string, string, string, string] | null;
+  signalBars?: number;
+  engineMode?: 'native' | 'web' | 'unavailable';
+  localStream: MediaStream | null;
+  remoteStream: MediaStream | null;
+}
+
+export interface PhoneCallActionInfo {
+  duration: number;
+  reasonClassName: string;
+  callId?: string;
+  video?: boolean;
+  isLuna?: boolean;
+}
+src/services/callCrypto.ts
+Ts
+import bigInt, {type BigInteger} from 'big-integer';
+
+/**
+ * Generates cryptographically strong random bytes in the browser / Android WebView.
+ */
+export function randomBytes(length: number): Uint8Array {
+  const out = new Uint8Array(length);
+  crypto.getRandomValues(out);
+  return out;
+}
+
+/**
+ * Safely normalizes Buffer / Uint8Array / ArrayBuffer / byte arrays to a clean Uint8Array view.
+ */
+export function toUint8Array(
+  input: Uint8Array | Buffer | ArrayBuffer | ArrayLike<number>
+): Uint8Array {
+  if (input instanceof ArrayBuffer) {
+    return new Uint8Array(input);
+  }
+  if (input instanceof Uint8Array) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  return Uint8Array.from(input);
+}
+
+// 1. Перевод Uint8Array / Buffer в BigInt (Big-Endian)
+export function bytesToBigInt(bytes: Uint8Array): bigint {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return BigInt('0x' + (hex || '0'));
+}
+
+// 2. Перевод BigInt строго в Buffer / Uint8Array длиной ровно 256 байт (дополнение нулями слева)
+export function bigIntTo256Bytes(num: bigint): Buffer {
+  if (num < 0n) {
+    throw new Error('DH value must be non-negative');
+  }
+  const hex = num.toString(16).padStart(512, '0'); // 512 hex-символов = ровно 256 байт
+  if (hex.length > 512) {
+    throw new Error(`DH value exceeds 256 bytes (hex length=${hex.length})`);
+  }
+  const out = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return Buffer.from(out);
+}
+
+// 3. Быстрое бинарное возведение в степень по модулю: (base ^ exp) % mod
+export function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
+  if (mod <= 0n) {
+    throw new Error('DH modulus must be positive');
+  }
+  let result = 1n;
+  base = ((base % mod) + mod) % mod;
+  while (exp > 0n) {
+    if (exp % 2n === 1n) {
+      result = (result * base) % mod;
+    }
+    exp = exp >> 1n;
+    base = (base * base) % mod;
+  }
+  return result;
+}
+
+// 4. Вычисление keyFingerprint (последние 8 байт SHA-1(authKey) как signed int64 BigInt)
+export async function computeKeyFingerprint(
+  authKey256: Uint8Array
+): Promise<BigInteger> {
+  if (authKey256.byteLength !== 256) {
+    throw new Error(
+      `Invalid authKey length for keyFingerprint: expected 256 bytes, got ${authKey256.byteLength}`
+    );
+  }
+  const keyCopy = new Uint8Array(authKey256);
+  const sha1Buffer = await crypto.subtle.digest('SHA-1', keyCopy);
+  const sha1Bytes = new Uint8Array(sha1Buffer);
+  // Берём последние 8 байт (индексы 12..19) в little-endian
+  const view = new DataView(sha1Bytes.buffer, 12, 8);
+  const signedInt64 = view.getBigInt64(0, true); // true = little-endian
+  // Конвертируем в big-integer, который ожидает GramJS для полей типа long
+  return bigInt(signedInt64.toString());
+}
+
+export function toBuffer(bytes: Uint8Array): Buffer {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+export async function sha256(data: Uint8Array): Promise<Uint8Array> {
+  const copy = new Uint8Array(data);
+  const digest = await crypto.subtle.digest('SHA-256', copy);
+  return new Uint8Array(digest);
+}
+
+export async function sha1(data: Uint8Array): Promise<Uint8Array> {
+  const copy = new Uint8Array(data);
+  const digest = await crypto.subtle.digest('SHA-1', copy);
+  return new Uint8Array(digest);
+}
+
+export interface DhPair {
+  aBytes: Uint8Array;
+  aBigInt: bigint;
+  gABytes: Buffer;
+  gAHash: Buffer;
+  p: bigint;
+  g: bigint;
+}
+
+/**
+ * Generates Diffie-Hellman private exponent `a` (mixed with server random),
+ * public value `g^a mod p` (strictly 256 bytes), and `SHA-256(g^a)` (32 bytes)
+ * for Telegram `phone.RequestCall` / `phone.AcceptCall` / `phone.ConfirmCall`.
+ */
+export async function generateDhPair(
+  pBytes: Uint8Array,
+  gInt: number,
+  serverRandom: Uint8Array
+): Promise<DhPair> {
+  const cleanP = toUint8Array(pBytes);
+  const cleanServerRandom = toUint8Array(serverRandom);
+
+  const p = bytesToBigInt(cleanP);
+  const g = BigInt(gInt);
+
+  const localRand = randomBytes(256);
+  const aBytes = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    const srv =
+      cleanServerRandom.length > 0
+        ? cleanServerRandom[i % cleanServerRandom.length]
+        : 0;
+    aBytes[i] = localRand[i] ^ srv;
+  }
+
+  const aBigInt = bytesToBigInt(aBytes);
+  const gABigInt = modPow(g, aBigInt, p);
+  if (gABigInt <= 1n || gABigInt >= p - 1n) {
+    throw new Error('Generated invalid g_a value for DH key exchange');
+  }
+
+  const gABytes = bigIntTo256Bytes(gABigInt);
+  const gAHash = Buffer.from(
+    await crypto.subtle.digest('SHA-256', new Uint8Array(gABytes))
+  );
+
+  return {aBytes, aBigInt, gABytes, gAHash, p, g};
+}
+
+export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+// ==================== TELEGRAM MTPROTO DH SAFETY & VERIFICATION ====================
+
+/** 2^2047 — нижняя граница для безопасного 2048-битного простого числа p в Telegram */
+export const TELEGRAM_DH_MIN_P = 1n << 2047n;
+/** 2^2048 — верхняя граница для безопасного 2048-битного простого числа p в Telegram */
+export const TELEGRAM_DH_MAX_P = 1n << 2048n;
+/** 2^(2048 - 64) — минимальное допустимое значение g_a / g_b */
+export const TELEGRAM_DH_MIN_PUBLIC = 1n << (2048n - 64n);
+/** Официальный размер таблицы эмодзи Telegram для верификации звонков */
+export const TELEGRAM_EMOJI_FINGERPRINT_COUNT = 333;
+
+const ALLOWED_TELEGRAM_G = new Set([2, 3, 4, 5, 6, 7]);
+
+/**
+ * Проверяет простоту большого числа тестом Миллера–Рабина.
+ * Используется для проверки p и (p - 1) / 2 согласно спецификации Telegram MTProto.
+ */
+export function isProbablePrime(n: bigint, rounds = 16): boolean {
+  if (n < 2n) return false;
+  const smallPrimes = [
+    2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n, 41n, 43n, 47n,
+  ];
+  for (const sp of smallPrimes) {
+    if (n === sp) return true;
+    if (n % sp === 0n) return false;
+  }
+
+  let d = n - 1n;
+  let s = 0;
+  while ((d & 1n) === 0n) {
+    d >>= 1n;
+    s++;
+  }
+
+  const fixedBases = [
+    2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n, 41n, 43n, 47n, 53n,
+  ];
+  const totalRounds = Math.max(1, Math.min(rounds, fixedBases.length));
+
+  for (let i = 0; i < totalRounds; i++) {
+    const a = fixedBases[i];
+    if (a >= n - 1n) continue;
+    let x = modPow(a, d, n);
+    if (x === 1n || x === n - 1n) continue;
+
+    let passed = false;
+    for (let r = 1; r < s; r++) {
+      x = (x * x) % n;
+      if (x === n - 1n) {
+        passed = true;
+        break;
+      }
+      if (x === 1n) return false;
+    }
+    if (!passed) return false;
+  }
+
+  return true;
+}
+
+export interface DhValidationResult {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * Кэш уже проверенных пар (pHex:g), чтобы не повторять тяжёлый тест простоты
+ * при каждом звонке с одной и той же конфигурацией MTProto DH.
+ */
+const verifiedDhConfigCache = new Map<string, DhValidationResult>();
+
+/**
+ * Полная проверка параметров p и g из messages.getDhConfig по правилам Telegram:
+ * https://core.telegram.org/api/end-to-end
+ */
+export function validateDhConfigParams(
+  pBytes: Uint8Array,
+  gInt: number,
+  options?: {checkPrimality?: boolean}
+): DhValidationResult {
+  const cleanP = toUint8Array(pBytes);
+  if (cleanP.byteLength !== 256) {
+    return {ok: false, reason: 'invalid_p_length'};
+  }
+  if (!Number.isInteger(gInt) || !ALLOWED_TELEGRAM_G.has(gInt)) {
+    return {ok: false, reason: 'invalid_g'};
+  }
+
+  const p = bytesToBigInt(cleanP);
+  if (p <= TELEGRAM_DH_MIN_P || p >= TELEGRAM_DH_MAX_P) {
+    return {ok: false, reason: 'p_out_of_range'};
+  }
+  if ((p & 1n) === 0n) {
+    return {ok: false, reason: 'p_not_odd'};
+  }
+
+  // Проверка квадратичного вычета для g по спецификации Telegram
+  switch (gInt) {
+    case 2:
+      if (p % 8n !== 7n) return {ok: false, reason: 'g2_residue_mismatch'};
+      break;
+    case 3:
+      if (p % 3n !== 2n) return {ok: false, reason: 'g3_residue_mismatch'};
+      break;
+    case 4:
+      break;
+    case 5: {
+      const m = p % 5n;
+      if (m !== 1n && m !== 4n) {
+        return {ok: false, reason: 'g5_residue_mismatch'};
+      }
+      break;
+    }
+    case 6: {
+      const m = p % 24n;
+      if (m !== 19n && m !== 23n) {
+        return {ok: false, reason: 'g6_residue_mismatch'};
+      }
+      break;
+    }
+    case 7: {
+      const m = p % 7n;
+      if (m !== 3n && m !== 5n && m !== 6n) {
+        return {ok: false, reason: 'g7_residue_mismatch'};
+      }
+      break;
+    }
+    default:
+      return {ok: false, reason: 'invalid_g'};
+  }
+
+  const checkPrimality = options?.checkPrimality ?? true;
+  if (!checkPrimality) {
+    return {ok: true};
+  }
+
+  const cacheKey = `${p.toString(16)}:${gInt}`;
+  const cached = verifiedDhConfigCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  let result: DhValidationResult;
+  if (!isProbablePrime(p, 4)) {
+    result = {ok: false, reason: 'p_not_prime'};
+  } else if (!isProbablePrime((p - 1n) >> 1n, 4)) {
+    result = {ok: false, reason: 'q_not_prime'};
+  } else {
+    result = {ok: true};
+  }
+
+  if (verifiedDhConfigCache.size > 16) {
+    verifiedDhConfigCache.clear();
+  }
+  verifiedDhConfigCache.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * Проверка публичного DH-значения g_a или g_b по требованиям безопасности Telegram:
+ *   1 < gValue < p - 1
+ *   2^(2048-64) <= gValue <= p - 2^(2048-64)
+ */
+export function validateDhPublicValue(
+  gValueBytes: Uint8Array,
+  p: bigint
+): DhValidationResult {
+  const clean = toUint8Array(gValueBytes);
+  if (clean.byteLength === 0 || clean.byteLength > 256) {
+    return {ok: false, reason: 'invalid_public_length'};
+  }
+  if (p <= TELEGRAM_DH_MIN_P || p >= TELEGRAM_DH_MAX_P) {
+    return {ok: false, reason: 'invalid_modulus'};
+  }
+  const value = bytesToBigInt(clean);
+  if (value <= 1n || value >= p - 1n) {
+    return {ok: false, reason: 'public_trivial'};
+  }
+  const upperBound = p - TELEGRAM_DH_MIN_PUBLIC;
+  if (value < TELEGRAM_DH_MIN_PUBLIC || value > upperBound) {
+    return {ok: false, reason: 'public_out_of_safe_range'};
+  }
+  return {ok: true};
+}
+
+/**
+ * Вычисляет общий 256-байтный ключ звонка authKey = peerPublic^privateExponent mod p
+ * с обязательной проверкой безопасности peerPublic.
+ */
+export function computeCallSharedAuthKey(
+  peerPublicBytes: Uint8Array,
+  privateExponent: bigint,
+  p: bigint
+): Uint8Array {
+  const check = validateDhPublicValue(peerPublicBytes, p);
+  if (!check.ok) {
+    throw new Error(`Unsafe peer DH public value: ${check.reason}`);
+  }
+  if (privateExponent <= 1n || privateExponent >= p - 1n) {
+    throw new Error('Invalid DH private exponent');
+  }
+  const peerPublic = bytesToBigInt(toUint8Array(peerPublicBytes));
+  const shared = modPow(peerPublic, privateExponent, p);
+  if (shared <= 1n || shared >= p - 1n) {
+    throw new Error('Computed degenerate DH shared key');
+  }
+  return new Uint8Array(bigIntTo256Bytes(shared));
+}
+
+/**
+ * Вычисляет 4 индекса эмодзи верификации звонка по официальной формуле Telegram:
+ *   hash = SHA-256(authKey[256] || g_a[256])
+ *   4 последовательных 64-битных big-endian числа, маска 0x7fffffffffffffff, % tableSize
+ */
+export async function computeCallEmojiFingerprintIndices(
+  authKey256: Uint8Array,
+  gA256: Uint8Array,
+  tableSize = TELEGRAM_EMOJI_FINGERPRINT_COUNT
+): Promise<[number, number, number, number]> {
+  const key = toUint8Array(authKey256);
+  const gA = toUint8Array(gA256);
+  if (key.byteLength !== 256) {
+    throw new Error(`Expected 256-byte authKey, got ${key.byteLength}`);
+  }
+  if (gA.byteLength !== 256) {
+    throw new Error(`Expected 256-byte g_a, got ${gA.byteLength}`);
+  }
+  if (!Number.isInteger(tableSize) || tableSize <= 0) {
+    throw new Error(`Invalid emoji table size: ${tableSize}`);
+  }
+
+  const combined = new Uint8Array(512);
+  combined.set(key, 0);
+  combined.set(gA, 256);
+
+  const digest = await sha256(combined);
+  const view = new DataView(digest.buffer, digest.byteOffset, digest.byteLength);
+  const mod = BigInt(tableSize);
+  const mask = 0x7fffffffffffffffn;
+
+  const indices: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const chunk = view.getBigUint64(i * 8, false) & mask;
+    indices.push(Number(chunk % mod));
+  }
+
+  return [indices[0], indices[1], indices[2], indices[3]];
+}
+src/data/callVerificationEmojis.ts
+Ts
+import {
+  computeCallEmojiFingerprintIndices,
+  TELEGRAM_EMOJI_FINGERPRINT_COUNT,
+} from '../services/callCrypto';
+
+/**
+ * Официальная фиксированная таблица из 333 эмодзи Telegram (EncryptionKeyEmojifier.java)
+ * для визуальной проверки сквозного шифрования звонков (4 эмодзи).
+ * Порядок и количество элементов должны совпадать с официальным Telegram 1 в 1.
+ */
+export const TELEGRAM_CALL_VERIFICATION_EMOJIS: readonly string[] = [
+  "\uD83D\uDE09", "\uD83D\uDE0D", "\uD83D\uDE1B", "\uD83D\uDE2D", "\uD83D\uDE31", "\uD83D\uDE21", "\uD83D\uDE0E", "\uD83D\uDE34", "\uD83D\uDE35", "\uD83D\uDE08",
+  "\uD83D\uDE2C", "\uD83D\uDE07", "\uD83D\uDE0F", "\uD83D\uDC6E", "\uD83D\uDC77", "\uD83D\uDC82", "\uD83D\uDC76", "\uD83D\uDC68", "\uD83D\uDC69", "\uD83D\uDC74",
+  "\uD83D\uDC75", "\uD83D\uDE3B", "\uD83D\uDE3D", "\uD83D\uDE40", "\uD83D\uDC7A", "\uD83D\uDE48", "\uD83D\uDE49", "\uD83D\uDE4A", "\uD83D\uDC80", "\uD83D\uDC7D",
+  "\uD83D\uDCA9", "\uD83D\uDD25", "\uD83D\uDCA5", "\uD83D\uDCA4", "\uD83D\uDC42", "\uD83D\uDC40", "\uD83D\uDC43", "\uD83D\uDC45", "\uD83D\uDC44", "\uD83D\uDC4D",
+  "\uD83D\uDC4E", "\uD83D\uDC4C", "\uD83D\uDC4A", "✌", "✋", "\uD83D\uDC50", "\uD83D\uDC46", "\uD83D\uDC47", "\uD83D\uDC49", "\uD83D\uDC48",
+  "\uD83D\uDE4F", "\uD83D\uDC4F", "\uD83D\uDCAA", "\uD83D\uDEB6", "\uD83C\uDFC3", "\uD83D\uDC83", "\uD83D\uDC6B", "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC66", "\uD83D\uDC6C", "\uD83D\uDC6D",
+  "\uD83D\uDC85", "\uD83C\uDFA9", "\uD83D\uDC51", "\uD83D\uDC52", "\uD83D\uDC5F", "\uD83D\uDC5E", "\uD83D\uDC60", "\uD83D\uDC55", "\uD83D\uDC57", "\uD83D\uDC56",
+  "\uD83D\uDC59", "\uD83D\uDC5C", "\uD83D\uDC53", "\uD83C\uDF80", "\uD83D\uDC84", "\uD83D\uDC9B", "\uD83D\uDC99", "\uD83D\uDC9C", "\uD83D\uDC9A", "\uD83D\uDC8D",
+  "\uD83D\uDC8E", "\uD83D\uDC36", "\uD83D\uDC3A", "\uD83D\uDC31", "\uD83D\uDC2D", "\uD83D\uDC39", "\uD83D\uDC30", "\uD83D\uDC38", "\uD83D\uDC2F", "\uD83D\uDC28",
+  "\uD83D\uDC3B", "\uD83D\uDC37", "\uD83D\uDC2E", "\uD83D\uDC17", "\uD83D\uDC34", "\uD83D\uDC11", "\uD83D\uDC18", "\uD83D\uDC3C", "\uD83D\uDC27", "\uD83D\uDC25",
+  "\uD83D\uDC14", "\uD83D\uDC0D", "\uD83D\uDC22", "\uD83D\uDC1B", "\uD83D\uDC1D", "\uD83D\uDC1C", "\uD83D\uDC1E", "\uD83D\uDC0C", "\uD83D\uDC19", "\uD83D\uDC1A",
+  "\uD83D\uDC1F", "\uD83D\uDC2C", "\uD83D\uDC0B", "\uD83D\uDC10", "\uD83D\uDC0A", "\uD83D\uDC2B", "\uD83C\uDF40", "\uD83C\uDF39", "\uD83C\uDF3B", "\uD83C\uDF41",
+  "\uD83C\uDF3E", "\uD83C\uDF44", "\uD83C\uDF35", "\uD83C\uDF34", "\uD83C\uDF33", "\uD83C\uDF1E", "\uD83C\uDF1A", "\uD83C\uDF19", "\uD83C\uDF0E", "\uD83C\uDF0B",
+  "⚡", "☔", "❄", "⛄", "\uD83C\uDF00", "\uD83C\uDF08", "\uD83C\uDF0A", "\uD83C\uDF93", "\uD83C\uDF86", "\uD83C\uDF83",
+  "\uD83D\uDC7B", "\uD83C\uDF85", "\uD83C\uDF84", "\uD83C\uDF81", "\uD83C\uDF88", "\uD83D\uDD2E", "\uD83C\uDFA5", "\uD83D\uDCF7", "\uD83D\uDCBF", "\uD83D\uDCBB",
+  "☎", "\uD83D\uDCE1", "\uD83D\uDCFA", "\uD83D\uDCFB", "\uD83D\uDD09", "\uD83D\uDD14", "⏳", "⏰", "⌚", "\uD83D\uDD12",
+  "\uD83D\uDD11", "\uD83D\uDD0E", "\uD83D\uDCA1", "\uD83D\uDD26", "\uD83D\uDD0C", "\uD83D\uDD0B", "\uD83D\uDEBF", "\uD83D\uDEBD", "\uD83D\uDD27", "\uD83D\uDD28",
+  "\uD83D\uDEAA", "\uD83D\uDEAC", "\uD83D\uDCA3", "\uD83D\uDD2B", "\uD83D\uDD2A", "\uD83D\uDC8A", "\uD83D\uDC89", "\uD83D\uDCB0", "\uD83D\uDCB5", "\uD83D\uDCB3",
+  "✉", "\uD83D\uDCEB", "\uD83D\uDCE6", "\uD83D\uDCC5", "\uD83D\uDCC1", "✂", "\uD83D\uDCCC", "\uD83D\uDCCE", "✒", "✏",
+  "\uD83D\uDCD0", "\uD83D\uDCDA", "\uD83D\uDD2C", "\uD83D\uDD2D", "\uD83C\uDFA8", "\uD83C\uDFAC", "\uD83C\uDFA4", "\uD83C\uDFA7", "\uD83C\uDFB5", "\uD83C\uDFB9",
+  "\uD83C\uDFBB", "\uD83C\uDFBA", "\uD83C\uDFB8", "\uD83D\uDC7E", "\uD83C\uDFAE", "\uD83C\uDCCF", "\uD83C\uDFB2", "\uD83C\uDFAF", "\uD83C\uDFC8", "\uD83C\uDFC0",
+  "⚽", "⚾", "\uD83C\uDFBE", "\uD83C\uDFB1", "\uD83C\uDFC9", "\uD83C\uDFB3", "\uD83C\uDFC1", "\uD83C\uDFC7", "\uD83C\uDFC6", "\uD83C\uDFCA",
+  "\uD83C\uDFC4", "☕", "\uD83C\uDF7C", "\uD83C\uDF7A", "\uD83C\uDF77", "\uD83C\uDF74", "\uD83C\uDF55", "\uD83C\uDF54", "\uD83C\uDF5F", "\uD83C\uDF57",
+  "\uD83C\uDF71", "\uD83C\uDF5A", "\uD83C\uDF5C", "\uD83C\uDF61", "\uD83C\uDF73", "\uD83C\uDF5E", "\uD83C\uDF69", "\uD83C\uDF66", "\uD83C\uDF82", "\uD83C\uDF70",
+  "\uD83C\uDF6A", "\uD83C\uDF6B", "\uD83C\uDF6D", "\uD83C\uDF6F", "\uD83C\uDF4E", "\uD83C\uDF4F", "\uD83C\uDF4A", "\uD83C\uDF4B", "\uD83C\uDF52", "\uD83C\uDF47",
+  "\uD83C\uDF49", "\uD83C\uDF53", "\uD83C\uDF51", "\uD83C\uDF4C", "\uD83C\uDF50", "\uD83C\uDF4D", "\uD83C\uDF46", "\uD83C\uDF45", "\uD83C\uDF3D", "\uD83C\uDFE1",
+  "\uD83C\uDFE5", "\uD83C\uDFE6", "⛪", "\uD83C\uDFF0", "⛺", "\uD83C\uDFED", "\uD83D\uDDFB", "\uD83D\uDDFD", "\uD83C\uDFA0", "\uD83C\uDFA1",
+  "⛲", "\uD83C\uDFA2", "\uD83D\uDEA2", "\uD83D\uDEA4", "⚓", "\uD83D\uDE80", "✈", "\uD83D\uDE81", "\uD83D\uDE82", "\uD83D\uDE8B",
+  "\uD83D\uDE8E", "\uD83D\uDE8C", "\uD83D\uDE99", "\uD83D\uDE97", "\uD83D\uDE95", "\uD83D\uDE9B", "\uD83D\uDEA8", "\uD83D\uDE94", "\uD83D\uDE92", "\uD83D\uDE91",
+  "\uD83D\uDEB2", "\uD83D\uDEA0", "\uD83D\uDE9C", "\uD83D\uDEA6", "⚠", "\uD83D\uDEA7", "⛽", "\uD83C\uDFB0", "\uD83D\uDDFF", "\uD83C\uDFAA",
+  "\uD83C\uDFAD", "\uD83C\uDDEF\uD83C\uDDF5", "\uD83C\uDDF0\uD83C\uDDF7", "\uD83C\uDDE9\uD83C\uDDEA", "\uD83C\uDDE8\uD83C\uDDF3", "\uD83C\uDDFA\uD83C\uDDF8", "\uD83C\uDDEB\uD83C\uDDF7", "\uD83C\uDDEA\uD83C\uDDF8", "\uD83C\uDDEE\uD83C\uDDF9", "\uD83C\uDDF7\uD83C\uDDFA",
+  "\uD83C\uDDEC\uD83C\uDDE7", "1⃣", "2⃣", "3⃣", "4⃣", "5⃣", "6⃣", "7⃣", "8⃣", "9⃣",
+  "0⃣", "\uD83D\uDD1F", "❗", "❓", "♥", "♦", "\uD83D\uDCAF", "\uD83D\uDD17", "\uD83D\uDD31", "\uD83D\uDD34",
+  "\uD83D\uDD35", "\uD83D\uDD36", "\uD83D\uDD37",
+];
+
+/**
+ * Вычисляет 4 официальных эмодзи верификации звонка по authKey (256 байт) и g_a (256 байт).
+ * Результат полностью совпадает с официальными клиентами Telegram.
+ */
+export async function computeCallVerificationEmojis(
+  authKey256: Uint8Array,
+  gA256: Uint8Array
+): Promise<[string, string, string, string]> {
+  const tableSize =
+    TELEGRAM_CALL_VERIFICATION_EMOJIS.length === TELEGRAM_EMOJI_FINGERPRINT_COUNT
+      ? TELEGRAM_CALL_VERIFICATION_EMOJIS.length
+      : TELEGRAM_EMOJI_FINGERPRINT_COUNT;
+  const indices = await computeCallEmojiFingerprintIndices(
+    authKey256,
+    gA256,
+    tableSize
+  );
+  return [
+    TELEGRAM_CALL_VERIFICATION_EMOJIS[indices[0]],
+    TELEGRAM_CALL_VERIFICATION_EMOJIS[indices[1]],
+    TELEGRAM_CALL_VERIFICATION_EMOJIS[indices[2]],
+    TELEGRAM_CALL_VERIFICATION_EMOJIS[indices[3]],
+  ];
+}
+src/services/p2p/byteBuf.ts
+Ts
+/**
+ * ByteBuf (Buffer-style subarray view semantics over Uint8Array), CRC32C (Castagnoli),
+ * and browser-native gzip compress/decompress helpers for Telegram tgcalls P2P signaling.
+ */
+
+export class ByteBuf extends Uint8Array {
+  static alloc(size: number): ByteBuf {
+    return new ByteBuf(size);
+  }
+
+  static wrap(source: ArrayLike<number> | ArrayBufferLike): ByteBuf {
+    return new ByteBuf(source as ArrayLike<number>);
+  }
+
+  static concat(list: Uint8Array[]): ByteBuf {
+    let total = 0;
+    for (const item of list) {
+      total += item.length;
+    }
+    const result = new ByteBuf(total);
+    let offset = 0;
+    for (const item of list) {
+      result.set(item, offset);
+      offset += item.length;
+    }
+    return result;
+  }
+
+  private view(): DataView {
+    return new DataView(this.buffer, this.byteOffset, this.byteLength);
+  }
+
+  readUInt16BE(offset: number): number {
+    return this.view().getUint16(offset, false);
+  }
+
+  readUInt32BE(offset: number): number {
+    return this.view().getUint32(offset, false);
+  }
+
+  readUInt32LE(offset: number): number {
+    return this.view().getUint32(offset, true);
+  }
+
+  writeUInt16BE(value: number, offset: number): number {
+    this.view().setUint16(offset, value, false);
+    return offset + 2;
+  }
+
+  writeUInt32BE(value: number, offset: number): number {
+    this.view().setUint32(offset, value, false);
+    return offset + 4;
+  }
+
+  writeUInt32LE(value: number, offset: number): number {
+    this.view().setUint32(offset, value, true);
+    return offset + 4;
+  }
+
+  override slice(start?: number, end?: number): ByteBuf {
+    const sub = this.subarray(start, end);
+    return new ByteBuf(sub.buffer, sub.byteOffset, sub.byteLength);
+  }
+
+  copy(
+    target: Uint8Array,
+    targetStart = 0,
+    sourceStart = 0,
+    sourceEnd = this.length
+  ): number {
+    const sub = this.subarray(sourceStart, sourceEnd);
+    target.set(sub, targetStart);
+    return sub.length;
+  }
+
+  equals(other: Uint8Array): boolean {
+    if (this.length !== other.length) {
+      return false;
+    }
+    let diff = 0;
+    for (let i = 0; i < this.length; ++i) {
+      diff |= this[i] ^ other[i];
+    }
+    return diff === 0;
+  }
+}
+
+function makeTable(polynomial: number): Uint32Array {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) {
+      c = c & 1 ? polynomial ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+}
+
+let crc32cTable: Uint32Array | undefined;
+
+export function crc32c(data: Uint8Array): number {
+  const table = (crc32cTable ??= makeTable(0x82f63b78));
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) {
+    crc = (crc >>> 8) ^ table[(crc & 0xff) ^ data[i]];
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+export const P2P_SIGNALING_MAX_INFLATED_BYTES = 2 * 1024 * 1024;
+
+export function isGzip(data: Uint8Array): boolean {
+  return data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b;
+}
+
+function concatUint8(chunks: Uint8Array[], totalLength: number): Uint8Array {
+  const out = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Compresses bytes using browser-native CompressionStream('gzip').
+ * Falls back to raw bytes if CompressionStream is unavailable.
+ */
+export async function gzipCompress(data: Uint8Array): Promise<Uint8Array> {
+  if (typeof CompressionStream === 'undefined') {
+    return data;
+  }
+  const stream = new CompressionStream('gzip');
+  const writer = stream.writable.getWriter();
+  const copy = new Uint8Array(data);
+  void writer.write(copy).then(() => writer.close());
+
+  const reader = stream.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  return concatUint8(chunks, total);
+}
+
+/**
+ * Decompresses gzip bytes using browser-native DecompressionStream('gzip'),
+ * enforcing a max output size cap to avoid zip bombs.
+ */
+export async function gzipDecompress(
+  data: Uint8Array,
+  maxBytes = P2P_SIGNALING_MAX_INFLATED_BYTES
+): Promise<Uint8Array> {
+  if (!isGzip(data)) {
+    return data;
+  }
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('DecompressionStream (gzip) недоступен в этом браузере/WebView');
+  }
+  const stream = new DecompressionStream('gzip');
+  const writer = stream.writable.getWriter();
+  const copy = new Uint8Array(data);
+  void writer.write(copy).then(() => writer.close());
+
+  const reader = stream.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      void reader.cancel();
+      throw new Error('Распакованный signaling-пакет превысил допустимый размер');
+    }
+    chunks.push(value);
+  }
+  return concatUint8(chunks, total);
+}
+src/services/nativeTgCalls.ts
+Ts
+import {Capacitor, registerPlugin, type PluginListenerHandle} from '@capacitor/core';
+import {Api} from 'teleproto';
+
+export const TG_CALLS_MIN_LAYER = 65;
+export const TG_CALLS_MAX_LAYER = 93;
+
+export const TG_CALLS_LIBRARY_VERSIONS: readonly string[] = [
+  '14.0.0', '13.0.0', '12.0.0', '11.0.0', '10.0.0', '9.0.0',
+  '8.0.0', '7.0.0', '6.0.0', '5.0.0', '4.0.0', '2.7.7', '2.4.4',
+];
+
+export type NativeTgCallsState =
+  | 'idle' | 'waiting' | 'connecting' | 'established'
+  | 'reconnecting' | 'failed' | 'ended';
+
+export type NativeTgCallsAudioRoute = 'earpiece' | 'speaker' | 'bluetooth' | 'headset';
+export type NativeTgCallsCameraFacing = 'user' | 'environment';
+
+export interface NativeTgCallsLegacyConnection {
+  type: 'default';
+  id: string;
+  ip: string;
+  ipv6: string;
+  port: number;
+  peerTagBase64: string;
+}
+
+export interface NativeTgCallsWebrtcConnection {
+  type: 'webrtc';
+  id: string;
+  ip: string;
+  ipv6: string;
+  port: number;
+  turn: boolean;
+  stun: boolean;
+  username: string;
+  password: string;
+}
+
+export type NativeTgCallsConnection =
+  | NativeTgCallsLegacyConnection
+  | NativeTgCallsWebrtcConnection;
+
+export interface NativeTgCallsStartParams {
+  callId: string;
+  isOutgoing: boolean;
+  authKeyBase64: string;
+  layer: number;
+  version: string;
+  connections: NativeTgCallsConnection[];
+  isVideo: boolean;
+  enableP2p: boolean;
+  maxBitrateKbps?: number;
+  dataSaving?: 'never' | 'roaming' | 'always';
+  customParametersJson?: string;
+  peerName?: string;
+}
+
+export interface NativeTgCallsSupportInfo {
+  supported: boolean;
+  libraryVersion: string;
+  reason?: string;
+}
+
+export interface NativeTgCallsStartResult {
+  started: boolean;
+  error?: string;
+}
+
+export interface NativeTgCallsSignalingEvent {
+  callId: string;
+  dataBase64: string;
+}
+
+export interface NativeTgCallsStateEvent {
+  callId: string;
+  state: NativeTgCallsState;
+  detail?: string;
+}
+
+export interface NativeTgCallsSignalBarsEvent {
+  callId: string;
+  bars: number; // 1..4
+}
+
+export interface NativeTgCallsRemoteMediaEvent {
+  callId: string;
+  audioState: 'active' | 'muted';
+  videoState: 'inactive' | 'paused' | 'active';
+}
+
+export interface NativeTgCallsErrorEvent {
+  callId: string;
+  code: string;
+  message: string;
+}
+
+export interface LunaTgCallsPlugin {
+  isSupported(): Promise<NativeTgCallsSupportInfo>;
+  startCall(params: NativeTgCallsStartParams): Promise<NativeTgCallsStartResult>;
+  receiveSignalingData(params: {callId: string; dataBase64: string}): Promise<void>;
+  setMuted(params: {muted: boolean}): Promise<void>;
+  setAudioRoute(params: {route: NativeTgCallsAudioRoute}): Promise<void>;
+  setVideoEnabled(params: {enabled: boolean}): Promise<void>;
+  switchCamera(): Promise<{facing: NativeTgCallsCameraFacing}>;
+  setScreenShare(params: {enabled: boolean}): Promise<void>;
+  stopCall(params: {callId: string; reason?: string}): Promise<void>;
+  prepareAudioSession(params: {
+    callId: string;
+    route?: NativeTgCallsAudioRoute;
+    isVideo?: boolean;
+    peerName?: string;
+  }): Promise<{active: boolean}>;
+  updateAudioSessionState(params: {
+    state: 'connecting' | 'established' | 'reconnecting';
+    isVideo?: boolean;
+    peerName?: string;
+  }): Promise<void>;
+  releaseAudioSession(): Promise<void>;
+  addListener(eventName: 'signalingData', listener: (event: NativeTgCallsSignalingEvent) => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'stateChanged', listener: (event: NativeTgCallsStateEvent) => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'signalBars', listener: (event: NativeTgCallsSignalBarsEvent) => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'remoteMediaState', listener: (event: NativeTgCallsRemoteMediaEvent) => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'error', listener: (event: NativeTgCallsErrorEvent) => void): Promise<PluginListenerHandle>;
+}
+
+const rawPlugin = registerPlugin<LunaTgCallsPlugin>('LunaTgCalls');
+const NOOP_HANDLE: PluginListenerHandle = { remove: async () => {} };
+
+export function isNativeAndroidTgCallsRuntime(): boolean {
+  try {
+    return (
+      Capacitor.isNativePlatform() &&
+      Capacitor.getPlatform() === 'android' &&
+      Capacitor.isPluginAvailable('LunaTgCalls')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return '';
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export function base64ToBytes(base64: string): Uint8Array {
+  const cleaned = base64.trim();
+  if (!cleaned) return new Uint8Array(0);
+  const binary = atob(cleaned);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+export function mapTelegramConnectionsToNative(
+  connections?: Api.TypePhoneConnection[] | null
+): NativeTgCallsConnection[] {
+  if (!Array.isArray(connections) || connections.length === 0) {
+    return [];
+  }
+  const out: NativeTgCallsConnection[] = [];
+  for (const conn of connections) {
+    if (conn instanceof Api.PhoneConnectionWebrtc) {
+      out.push({
+        type: 'webrtc',
+        id: String(conn.id),
+        ip: conn.ip || '',
+        ipv6: conn.ipv6 || '',
+        port: Number(conn.port) || 0,
+        turn: Boolean(conn.turn),
+        stun: Boolean(conn.stun),
+        username: conn.username || '',
+        password: conn.password || '',
+      });
+    } else if (conn instanceof Api.PhoneConnection) {
+      const peerTag =
+        conn.peerTag instanceof Uint8Array
+          ? new Uint8Array(conn.peerTag.buffer, conn.peerTag.byteOffset, conn.peerTag.byteLength)
+          : new Uint8Array(0);
+      out.push({
+        type: 'default',
+        id: String(conn.id),
+        ip: conn.ip || '',
+        ipv6: conn.ipv6 || '',
+        port: Number(conn.port) || 0,
+        peerTagBase64: bytesToBase64(peerTag),
+      });
+    }
+  }
+  return out;
+}
+
+let cachedNativeSupport: NativeTgCallsSupportInfo | null = null;
+
+export const nativeTgCalls = {
+  isAvailable(): boolean {
+    return isNativeAndroidTgCallsRuntime();
+  },
+  isNativeEngineLoadedSync(): boolean {
+    return Boolean(cachedNativeSupport?.supported);
+  },
+  async isSupported(): Promise<NativeTgCallsSupportInfo> {
+    if (!isNativeAndroidTgCallsRuntime()) {
+      cachedNativeSupport = {
+        supported: false,
+        libraryVersion: '',
+        reason: Capacitor.isNativePlatform() ? 'plugin_missing' : 'web_disabled',
+      };
+      return cachedNativeSupport;
+    }
+    if (cachedNativeSupport) return cachedNativeSupport;
+    try {
+      cachedNativeSupport = await rawPlugin.isSupported();
+      return cachedNativeSupport;
+    } catch {
+      cachedNativeSupport = { supported: false, libraryVersion: '', reason: 'native_error' };
+      return cachedNativeSupport;
+    }
+  },
+  async startCall(params: NativeTgCallsStartParams): Promise<NativeTgCallsStartResult> {
+    if (!isNativeAndroidTgCallsRuntime()) return { started: false, error: 'web_disabled' };
+    return rawPlugin.startCall(params);
+  },
+  async receiveSignalingData(callId: string, data: Uint8Array): Promise<void> {
+    if (!isNativeAndroidTgCallsRuntime()) return;
+    await rawPlugin.receiveSignalingData({ callId, dataBase64: bytesToBase64(data) });
+  },
+  async setMuted(muted: boolean): Promise<void> {
+    if (!isNativeAndroidTgCallsRuntime()) return;
+    await rawPlugin.setMuted({muted});
+  },
+  async setAudioRoute(route: NativeTgCallsAudioRoute): Promise<void> {
+    if (!isNativeAndroidTgCallsRuntime()) return;
+    await rawPlugin.setAudioRoute({route});
+  },
+  async setVideoEnabled(enabled: boolean): Promise<void> {
+    if (!isNativeAndroidTgCallsRuntime()) return;
+    await rawPlugin.setVideoEnabled({enabled});
+  },
+  async switchCamera(): Promise<{facing: NativeTgCallsCameraFacing}> {
+    if (!isNativeAndroidTgCallsRuntime()) return {facing: 'user'};
+    return rawPlugin.switchCamera();
+  },
+  async setScreenShare(enabled: boolean): Promise<void> {
+    if (!isNativeAndroidTgCallsRuntime()) return;
+    await rawPlugin.setScreenShare({enabled});
+  },
+  async stopCall(callId: string, reason?: string): Promise<void> {
+    if (!isNativeAndroidTgCallsRuntime()) return;
+    await rawPlugin.stopCall({callId, reason});
+  },
+  async prepareAudioSession(params: {
+    callId: string;
+    route?: NativeTgCallsAudioRoute;
+    isVideo?: boolean;
+    peerName?: string;
+  }): Promise<void> {
+    if (!isNativeAndroidTgCallsRuntime()) return;
+    try { await rawPlugin.prepareAudioSession(params); } catch { /* older APK */ }
+  },
+  async updateAudioSessionState(params: {
+    state: 'connecting' | 'established' | 'reconnecting';
+    isVideo?: boolean;
+    peerName?: string;
+  }): Promise<void> {
+    if (!isNativeAndroidTgCallsRuntime()) return;
+    try { await rawPlugin.updateAudioSessionState(params); } catch { /* older APK */ }
+  },
+  async releaseAudioSession(): Promise<void> {
+    if (!isNativeAndroidTgCallsRuntime()) return;
+    try { await rawPlugin.releaseAudioSession(); } catch { /* older APK */ }
+  },
+  async onSignalingData(listener: (event: NativeTgCallsSignalingEvent) => void): Promise<PluginListenerHandle> {
+    if (!isNativeAndroidTgCallsRuntime()) return NOOP_HANDLE;
+    return rawPlugin.addListener('signalingData', listener);
+  },
+  async onStateChanged(listener: (event: NativeTgCallsStateEvent) => void): Promise<PluginListenerHandle> {
+    if (!isNativeAndroidTgCallsRuntime()) return NOOP_HANDLE;
+    return rawPlugin.addListener('stateChanged', listener);
+  },
+  async onSignalBars(listener: (event: NativeTgCallsSignalBarsEvent) => void): Promise<PluginListenerHandle> {
+    if (!isNativeAndroidTgCallsRuntime()) return NOOP_HANDLE;
+    return rawPlugin.addListener('signalBars', listener);
+  },
+  async onRemoteMediaState(listener: (event: NativeTgCallsRemoteMediaEvent) => void): Promise<PluginListenerHandle> {
+    if (!isNativeAndroidTgCallsRuntime()) return NOOP_HANDLE;
+    return rawPlugin.addListener('remoteMediaState', listener);
+  },
+  async onError(listener: (event: NativeTgCallsErrorEvent) => void): Promise<PluginListenerHandle> {
+    if (!isNativeAndroidTgCallsRuntime()) return NOOP_HANDLE;
+    return rawPlugin.addListener('error', listener);
+  },
+};
+src/services/telegramClient.ts (RPC, апдейты и форматирование истории звонков)
+Ts
+// Callbacks (строки 181–185)
+onPhoneCallUpdate?: (update: Api.UpdatePhoneCall, accountUserId?: string | null) => void;
+onPhoneCallSignalingData?: (
+  update: Api.UpdatePhoneCallSignalingData,
+  accountUserId?: string | null
+) => void;
+
+// RPC-обёртки звонков (строки 5523–5716)
+public async sendLunaCallSignal(
+  _chatId: string,
+  _payloadText: string,
+  _revokeDelayMs = 0
+): Promise<number | null> {
+  return null; // Legacy DM-сигналинг навсегда отключён
+}
+
+public async deleteLunaCallSignalMessage(chatId: string, msgId: number): Promise<void> {
+  if (!this.client || !chatId || !msgId || msgId <= 0) return;
+  try {
+    const inputPeer = await this.resolveCallSignalInputPeer(chatId);
+    if (!inputPeer) return;
+    await this.client.deleteMessages(inputPeer as never, [msgId], {revoke: true});
+  } catch {
+    this.signalInputPeerCache.delete(chatId);
+  }
+}
+
+public async getDhConfig(ownerUserId?: string | null): Promise<{
+  g: number;
+  p: Uint8Array;
+  random: Uint8Array;
+} | null> {
+  const client = this.resolveCallClient(ownerUserId);
+  if (!client) return null;
+  if (!client.connected) {
+    if (client === this.client) await this.ensureConnected();
+    else await client.connect();
+  }
+  const res = await client.invoke(
+    new Api.messages.GetDhConfig({version: 0, randomLength: 256})
+  );
+  if (res instanceof Api.messages.DhConfig) {
+    return { g: res.g, p: new Uint8Array(res.p), random: new Uint8Array(res.random) };
+  }
+  return null;
+}
+
+public async requestPhoneCall(
+  userId: string,
+  randomId: number,
+  gAHash: Buffer,
+  protocol: Api.PhoneCallProtocol,
+  video = false
+): Promise<Api.phone.PhoneCall> {
+  if (!this.client) throw new Error('Нет подключения к Telegram.');
+  if (!this.client.connected) await this.ensureConnected();
+  const peer = this.resolvePeer(userId);
+  const inputUser = await this.client.getInputEntity(
+    peer as Parameters<TelegramClient['getInputEntity']>[0]
+  );
+  return this.client.invoke(
+    new Api.phone.RequestCall({ userId: inputUser, randomId, gAHash, protocol, video })
+  );
+}
+
+public async receivedPhoneCall(
+  peer: Api.InputPhoneCall,
+  ownerUserId?: string | null
+): Promise<void> {
+  const client = this.resolveCallClient(ownerUserId);
+  if (!client) return;
+  try { await client.invoke(new Api.phone.ReceivedCall({peer})); } catch { /* non-critical ack */ }
+}
+
+public async acceptPhoneCall(
+  peer: Api.InputPhoneCall,
+  gB: Buffer,
+  protocol: Api.PhoneCallProtocol,
+  ownerUserId?: string | null
+): Promise<Api.phone.PhoneCall> {
+  const client = this.resolveCallClient(ownerUserId);
+  if (!client) throw new Error('Нет подключения к Telegram.');
+  if (!client.connected) {
+    if (client === this.client) await this.ensureConnected();
+    else await client.connect();
+  }
+  return client.invoke(new Api.phone.AcceptCall({ peer, gB, protocol }));
+}
+
+public async confirmPhoneCall(
+  peer: Api.InputPhoneCall,
+  gA: Buffer,
+  keyFingerprint: bigInt.BigInteger,
+  protocol: Api.PhoneCallProtocol,
+  ownerUserId?: string | null
+): Promise<Api.phone.PhoneCall> {
+  const client = this.resolveCallClient(ownerUserId);
+  if (!client) throw new Error('Нет подключения к Telegram.');
+  if (!client.connected) {
+    if (client === this.client) await this.ensureConnected();
+    else await client.connect();
+  }
+  return client.invoke(
+    new Api.phone.ConfirmCall({ peer, gA, keyFingerprint, protocol })
+  );
+}
+
+public async discardPhoneCall(
+  peer: Api.InputPhoneCall,
+  duration: number,
+  reason: Api.TypePhoneCallDiscardReason,
+  connectionId: bigInt.BigInteger,
+  video = false,
+  ownerUserId?: string | null
+): Promise<void> {
+  const client = this.resolveCallClient(ownerUserId);
+  if (!client) return;
+  try {
+    await client.invoke(
+      new Api.phone.DiscardCall({
+        peer,
+        duration: Math.max(0, Math.floor(duration)),
+        reason,
+        connectionId,
+        video,
+      })
+    );
+  } catch { /* ignore already-discarded */ }
+}
+
+public async sendPhoneCallSignalingData(
+  peer: Api.InputPhoneCall,
+  data: Uint8Array,
+  ownerUserId?: string | null
+): Promise<boolean> {
+  const client = this.resolveCallClient(ownerUserId);
+  if (!client) return false;
+  try {
+    if (!client.connected) {
+      if (client === this.client) await this.ensureConnected();
+      else await client.connect();
+    }
+    await client.invoke(
+      new Api.phone.SendSignalingData({
+        peer,
+        data: Buffer.from(data.buffer, data.byteOffset, data.byteLength),
+      })
+    );
+    return true;
+  } catch (err) {
+    console.warn('[LunaCall] Ошибка отправки signalingData:', err);
+    return false;
+  }
+}
+
+// Подписки на апдейты MTProto (строки 11240–11256 для pinnedCallClient и 11810–11824 для основного клиента)
+this.addTrackedHandler(
+  (update: unknown) => {
+    try {
+      const ownerId = this.me?.id ?? activeCallOwnerId;
+      if (update instanceof Api.UpdatePhoneCall) {
+        this.callbacks.onPhoneCallUpdate?.(update, ownerId);
+      } else if (update instanceof Api.UpdatePhoneCallSignalingData) {
+        this.callbacks.onPhoneCallSignalingData?.(update, ownerId);
+      }
+    } catch {
+      // ignore malformed phone call update
+    }
+  },
+  new Raw({types: [Api.UpdatePhoneCall, Api.UpdatePhoneCallSignalingData]})
+);
+
+// Форматирование записи звонка в истории сообщений (строки 14288–14368)
+export interface FormattedPhoneCall {
+  title: string;
+  subtitle: string;
+  isMissed: boolean;
+}
+
+export function formatPhoneCallMessage(
+  msg: {
+    date: number;
+    out: boolean;
+    action?: {duration?: number; video?: boolean; reason?: {className?: string}};
+  },
+  showSeconds?: boolean
+): FormattedPhoneCall {
+  const action = msg.action;
+  const isOutgoing = Boolean(msg.out);
+  const isVideo = Boolean(action?.video);
+  const duration = Math.max(0, Math.floor(action?.duration || 0));
+  const reasonName = action?.reason?.className || '';
+  const callTime = formatTimeWithPref(msg.date, showSeconds, 'ru-RU');
+
+  const formatDuration = (sec: number) => {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return s > 0 ? `${h} ч ${m} мин ${s} сек` : m > 0 ? `${h} ч ${m} мин` : `${h} ч`;
+    if (m > 0) return s > 0 ? `${m} мин ${s} сек` : `${m} мин`;
+    return `${s} сек`;
+  };
+
+  const noun = isVideo ? 'видеозвонок' : 'звонок';
+  if (reasonName === 'PhoneCallDiscardReasonBusy') {
+    return { title: isVideo ? 'Видеозвонок отклонён' : 'Звонок отклонён', subtitle: callTime, isMissed: true };
+  }
+  if (reasonName === 'PhoneCallDiscardReasonDisconnect' && duration === 0) {
+    return { title: isVideo ? 'Видеозвонок прерван' : 'Звонок прерван', subtitle: callTime, isMissed: true };
+  }
+  if (reasonName === 'PhoneCallDiscardReasonMissed' || duration === 0) {
+    return {
+      title: isOutgoing
+        ? (isVideo ? 'Отменённый видеозвонок' : 'Отменённый звонок')
+        : (isVideo ? 'Пропущенный видеозвонок' : 'Пропущенный звонок'),
+      subtitle: callTime,
+      isMissed: !isOutgoing,
+    };
+  }
+  if (reasonName === 'PhoneCallDiscardReasonDisconnect') {
+    return { title: isVideo ? 'Видеозвонок прерван' : 'Звонок прерван', subtitle: `${callTime} · ${formatDuration(duration)}`, isMissed: false };
+  }
+  return { title: isOutgoing ? `Исходящий ${noun}` : `Входящий ${noun}`, subtitle: `${callTime} · ${formatDuration(duration)}`, isMissed: false };
+}
+Напиши, какой файл выдать следующим целиком: callManager.ts, webCallEngine.ts или CallOverlay.tsx (могу отдать их по очереди без единого пропуска).

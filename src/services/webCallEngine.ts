@@ -10,6 +10,20 @@ import {
   unlockVoiceModAudioContext,
   type VoiceModProcessor,
 } from './voiceModService';
+import {
+  buildRemoteSdpFromTgCalls,
+  buildTgCallsCandidateMessage,
+  buildTgCallsCandidatesBatch,
+  extractOfferMids,
+  isTgCallsSignalingType,
+  parseIncomingCandidatesMessage,
+  parseIncomingInitialSetup,
+  parseIncomingNegotiateChannels,
+  parseLocalSdpForTgCalls,
+  type TgCallsInitialSetupMessage,
+  type TgCallsNegotiateChannelsMessage,
+  type TgCallsOfferMidDescriptor,
+} from './p2p/tgCallsSignaling';
 
 const K_SINGLE_MESSAGE_BIT = 0x80000000;
 const K_REQUIRES_ACK_BIT = 0x40000000;
@@ -550,6 +564,16 @@ function getAndroidScreenShareBridge(): LunaScreenShareBridge | null {
 const REMOTE_VIDEO_MUTE_HIDE_MS = 1500;
 const REMOTE_VIDEO_EXPLICIT_OFF_GUARD_MS = 1200;
 const REMOTE_VIDEO_START_GRACE_MS = 4000;
+const TGCALLS_OUTGOING_FALLBACK_MS = 2200;
+
+function randomPositiveUint32(): number {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const arr = new Uint32Array(1);
+    crypto.getRandomValues(arr);
+    return (arr[0] & 0x7fffffff) || 1;
+  }
+  return Math.floor(Math.random() * 0x7fffffff) || 1;
+}
 
 function isMobileDevice(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -663,7 +687,21 @@ export class WebCallEngine {
   private disconnectGraceTimer: number | null = null;
   private iceRestartWaitTimer: number | null = null;
   private iceRestartAttempted = false;
-  private reportedIncompatiblePeer = false;
+  private peerSignalingMode: 'unknown' | 'luna-sdp' | 'tgcalls' = 'unknown';
+  private isVideoCallInit = false;
+  private tgCallsFallbackTimer: number | null = null;
+  private tgCallsProbeSent = false;
+  private tgCallsLocalInitialSetupSent = false;
+  private tgCallsSessionId = '1';
+  private tgCallsSessionVersion = 1;
+  private tgCallsLocalExchangeId = 1;
+  private tgCallsRemoteSetup: TgCallsInitialSetupMessage | null = null;
+  private tgCallsRemoteChannels: TgCallsNegotiateChannelsMessage | null = null;
+  private tgCallsRemoteMids: Array<{mid: string; kind: 'audio' | 'video'; mline: number}> = [];
+  private tgCallsLocalOfferMids: TgCallsOfferMidDescriptor[] = [];
+  private tgCallsLastAppliedSignature = '';
+  private localIceBuffer: RTCIceCandidateInit[] = [];
+  private lastLocalSdpForTgCalls = '';
 
   public static isSupported(): boolean {
     return (
@@ -704,7 +742,21 @@ export class WebCallEngine {
     this.incomingChain = Promise.resolve();
     this.outgoingChain = Promise.resolve();
     this.iceRestartAttempted = false;
-    this.reportedIncompatiblePeer = false;
+    this.peerSignalingMode = 'unknown';
+    this.isVideoCallInit = opts.isVideo;
+    this.tgCallsFallbackTimer = null;
+    this.tgCallsProbeSent = false;
+    this.tgCallsLocalInitialSetupSent = false;
+    this.tgCallsSessionId = String(Math.floor(Date.now() / 1000));
+    this.tgCallsSessionVersion = 1;
+    this.tgCallsLocalExchangeId = randomPositiveUint32();
+    this.tgCallsRemoteSetup = null;
+    this.tgCallsRemoteChannels = null;
+    this.tgCallsRemoteMids = [];
+    this.tgCallsLocalOfferMids = [];
+    this.tgCallsLastAppliedSignature = '';
+    this.localIceBuffer = [];
+    this.lastLocalSdpForTgCalls = '';
     this.cipher = new TelegramSignalingCipher(opts.authKey, opts.isOutgoing, opts.version);
 
     const iceServers = buildIceServers(opts.connections);
@@ -770,6 +822,21 @@ export class WebCallEngine {
 
     pc.onicecandidate = (ev) => {
       if (this.disposed || !ev.candidate || !this.cipher) return;
+      const candInit: RTCIceCandidateInit = {
+        candidate: ev.candidate.candidate,
+        sdpMid: ev.candidate.sdpMid ?? '0',
+        sdpMLineIndex: ev.candidate.sdpMLineIndex ?? 0,
+      };
+      if (ev.candidate.candidate && this.localIceBuffer.length < 64) {
+        this.localIceBuffer.push(candInit);
+      }
+      if (this.peerSignalingMode === 'tgcalls') {
+        const tgMsg = buildTgCallsCandidateMessage(ev.candidate);
+        if (tgMsg) {
+          void this.emitEncrypted(tgMsg as unknown as Record<string, unknown>);
+        }
+        return;
+      }
       const payload = {
         '@type': 'candidate',
         sdp: ev.candidate.candidate,
@@ -777,6 +844,12 @@ export class WebCallEngine {
         mline: ev.candidate.sdpMLineIndex ?? 0,
       };
       void this.emitEncrypted(payload);
+      if (this.peerSignalingMode === 'unknown' && this.tgCallsProbeSent) {
+        const tgMsg = buildTgCallsCandidateMessage(ev.candidate);
+        if (tgMsg) {
+          void this.emitEncrypted(tgMsg as unknown as Record<string, unknown>);
+        }
+      }
     };
 
     const clearDisconnectTimer = () => {
@@ -819,7 +892,9 @@ export class WebCallEngine {
         }
         this.callbacks?.onStateChanged(
           'failed',
-          'WebRTC соединение не удалось (возможно, P2P заблокирован NAT/фаерволом).'
+          this.peerSignalingMode === 'tgcalls'
+            ? 'Не удалось установить P2P-соединение с официальным Telegram (возможно, сеть требует проприетарный relay/reflector Telegram).'
+            : 'WebRTC соединение не удалось (возможно, P2P заблокирован NAT/фаерволом).'
         );
       }, 8000);
       return true;
@@ -855,7 +930,9 @@ export class WebCallEngine {
             if (!tryIceRestart()) {
               this.callbacks?.onStateChanged(
                 'failed',
-                'WebRTC соединение потеряно (возможно, P2P заблокирован NAT/фаерволом).'
+                this.peerSignalingMode === 'tgcalls'
+                  ? 'Соединение с официальным Telegram потеряно (возможно, сеть требует проприетарный relay/reflector Telegram).'
+                  : 'WebRTC соединение потеряно (возможно, P2P заблокирован NAT/фаерволом).'
               );
             }
           }, 10_000);
@@ -868,7 +945,9 @@ export class WebCallEngine {
         }
         this.callbacks?.onStateChanged(
           'failed',
-          'WebRTC соединение не удалось (возможно, P2P заблокирован NAT/фаерволом).'
+          this.peerSignalingMode === 'tgcalls'
+            ? 'Не удалось установить P2P-соединение с официальным Telegram (возможно, сеть требует проприетарный relay/reflector Telegram).'
+            : 'WebRTC соединение не удалось (возможно, P2P заблокирован NAT/фаерволом).'
         );
       }
     };
@@ -1066,8 +1145,9 @@ export class WebCallEngine {
       }, 1800);
     }
 
-    // Инициатор (outgoing) сразу создаёт и отправляет SDP offer
-    // Always offer to receive video so either side can turn on camera or screen share seamlessly.
+    // Инициатор (outgoing) сразу создаёт и отправляет SDP offer для клиентов Luna.
+    // Если собеседник — официальный клиент Telegram (не ответил SDP answer за 2.2 сек),
+    // дополнительно отправляем tgcalls InitialSetup + NegotiateChannels + Candidates.
     if (this.isOutgoing) {
       this.makingOffer = true;
       try {
@@ -1078,14 +1158,76 @@ export class WebCallEngine {
         if (this.disposed) return;
         await pc.setLocalDescription(offer);
         if (offer.sdp) {
+          this.lastLocalSdpForTgCalls = offer.sdp;
+          this.tgCallsLocalOfferMids = extractOfferMids(offer.sdp);
           await this.emitSdpSignal({
             '@type': 'offer',
             sdp: offer.sdp,
           });
+          this.scheduleOutgoingTgCallsProbe();
         }
       } finally {
         this.makingOffer = false;
       }
+    }
+  }
+
+  private clearTgCallsFallbackTimer(): void {
+    if (this.tgCallsFallbackTimer !== null) {
+      window.clearTimeout(this.tgCallsFallbackTimer);
+      this.tgCallsFallbackTimer = null;
+    }
+  }
+
+  private scheduleOutgoingTgCallsProbe(): void {
+    this.clearTgCallsFallbackTimer();
+    this.tgCallsFallbackTimer = window.setTimeout(() => {
+      this.tgCallsFallbackTimer = null;
+      if (
+        this.disposed ||
+        this.peerSignalingMode !== 'unknown' ||
+        this.tgCallsProbeSent ||
+        !this.lastLocalSdpForTgCalls
+      ) {
+        return;
+      }
+      void this.emitTgCallsProbeFromLocalOffer();
+    }, TGCALLS_OUTGOING_FALLBACK_MS);
+  }
+
+  private async emitTgCallsProbeFromLocalOffer(): Promise<void> {
+    if (this.disposed || !this.cipher || !this.lastLocalSdpForTgCalls) return;
+    if (this.tgCallsProbeSent && this.peerSignalingMode === 'unknown') return;
+    this.tgCallsProbeSent = true;
+    try {
+      const parsed = parseLocalSdpForTgCalls(this.lastLocalSdpForTgCalls, {
+        exchangeId: this.tgCallsLocalExchangeId,
+        includeVideo: this.isVideoCallInit || Boolean(this.videoTrack),
+        setupOverride: 'actpass',
+      });
+      if (
+        !parsed.initialSetup.ufrag ||
+        !parsed.initialSetup.pwd ||
+        parsed.initialSetup.fingerprints.length === 0 ||
+        parsed.negotiateChannels.contents.length === 0
+      ) {
+        return;
+      }
+      if (!this.tgCallsLocalInitialSetupSent) {
+        this.tgCallsLocalInitialSetupSent = true;
+        await this.emitEncrypted(
+          parsed.initialSetup as unknown as Record<string, unknown>
+        );
+      }
+      await this.emitEncrypted(
+        parsed.negotiateChannels as unknown as Record<string, unknown>
+      );
+      const batch = buildTgCallsCandidatesBatch(this.localIceBuffer);
+      if (batch) {
+        await this.emitEncrypted(batch as unknown as Record<string, unknown>);
+      }
+    } catch (err) {
+      console.warn('[WebCallEngine] tgcalls probe failed:', err);
     }
   }
 
@@ -1356,6 +1498,8 @@ export class WebCallEngine {
     this.mediaChannel = channel;
     channel.onopen = () => {
       if (this.disposed) return;
+      this.clearTgCallsFallbackTimer();
+      this.peerSignalingMode = 'luna-sdp';
       this.emitMediaState();
     };
     channel.onmessage = (ev) => {
@@ -1618,7 +1762,20 @@ export class WebCallEngine {
       }
       await pc.setLocalDescription(offer);
       if (offer.sdp) {
-        await this.emitSdpSignal({'@type': 'offer', sdp: offer.sdp});
+        this.lastLocalSdpForTgCalls = offer.sdp;
+        this.tgCallsLocalOfferMids = extractOfferMids(offer.sdp);
+        if (this.peerSignalingMode === 'tgcalls') {
+          await this.emitTgCallsFromLocalSdp(offer.sdp, {
+            exchangeId: ++this.tgCallsLocalExchangeId,
+            includeVideo:
+              this.isVideoCallInit ||
+              Boolean(this.videoTrack) ||
+              (this.tgCallsRemoteChannels?.contents.some((c) => c['@type'] === 'video') ?? false),
+            setupOverride: 'actpass',
+          });
+        } else {
+          await this.emitSdpSignal({'@type': 'offer', sdp: offer.sdp});
+        }
       }
     } catch (err) {
       console.warn('[WebCallEngine] renegotiation failed:', err);
@@ -1649,7 +1806,21 @@ export class WebCallEngine {
       if (this.disposed || !this.pc) return;
       await pc.setLocalDescription(offer);
       if (offer.sdp) {
-        await this.emitSdpSignal({'@type': 'offer', sdp: offer.sdp});
+        this.lastLocalSdpForTgCalls = offer.sdp;
+        this.tgCallsLocalOfferMids = extractOfferMids(offer.sdp);
+        if (this.peerSignalingMode === 'tgcalls') {
+          this.tgCallsLocalInitialSetupSent = false;
+          await this.emitTgCallsFromLocalSdp(offer.sdp, {
+            exchangeId: ++this.tgCallsLocalExchangeId,
+            includeVideo:
+              this.isVideoCallInit ||
+              Boolean(this.videoTrack) ||
+              (this.tgCallsRemoteChannels?.contents.some((c) => c['@type'] === 'video') ?? false),
+            setupOverride: 'actpass',
+          });
+        } else {
+          await this.emitSdpSignal({'@type': 'offer', sdp: offer.sdp});
+        }
       }
     } catch {
       // ignore ICE restart errors
@@ -1714,6 +1885,8 @@ export class WebCallEngine {
     const type = typeof msg['@type'] === 'string' ? msg['@type'] : '';
 
     if (type === 'offer' && typeof msg.sdp === 'string') {
+      this.clearTgCallsFallbackTimer();
+      this.peerSignalingMode = 'luna-sdp';
       if (typeof msg.sigSeq === 'number' && Number.isFinite(msg.sigSeq)) {
         if (msg.sigSeq <= this.lastRemoteSigSeq) {
           return;
@@ -1756,6 +1929,8 @@ export class WebCallEngine {
     }
 
     if (type === 'answer' && typeof msg.sdp === 'string') {
+      this.clearTgCallsFallbackTimer();
+      this.peerSignalingMode = 'luna-sdp';
       if (typeof msg.sigSeq === 'number' && Number.isFinite(msg.sigSeq)) {
         if (msg.sigSeq <= this.lastRemoteSigSeq) {
           return;
@@ -1779,6 +1954,10 @@ export class WebCallEngine {
     }
 
     if (type === 'renegotiate') {
+      if (this.peerSignalingMode === 'unknown') {
+        this.clearTgCallsFallbackTimer();
+        this.peerSignalingMode = 'luna-sdp';
+      }
       if (typeof msg.sigSeq === 'number' && Number.isFinite(msg.sigSeq)) {
         if (msg.sigSeq <= this.lastRemoteSigSeq) {
           return;
@@ -1809,19 +1988,45 @@ export class WebCallEngine {
       return;
     }
 
-    if (
-      type === 'InitialSetup' ||
-      type === 'NegotiateChannels' ||
-      type === 'Candidates'
-    ) {
-      if (!this.reportedIncompatiblePeer) {
-        this.reportedIncompatiblePeer = true;
-        this.callbacks?.onStateChanged(
-          'failed',
-          'Этот пользователь не использует клиент Luna. Звонки доступны только между пользователями Luna'
-        );
+    if (isTgCallsSignalingType(type)) {
+      this.clearTgCallsFallbackTimer();
+      const switchedToTgCalls = this.peerSignalingMode !== 'tgcalls';
+      this.peerSignalingMode = 'tgcalls';
+      if (switchedToTgCalls && this.isOutgoing && !this.tgCallsProbeSent && this.lastLocalSdpForTgCalls) {
+        // Peer initiated tgcalls before our 2.2s probe fired: send our setup/channels/candidates too
+        void this.emitTgCallsProbeFromLocalOffer();
       }
-      return;
+
+      if (type === 'InitialSetup') {
+        const parsed = parseIncomingInitialSetup(msg);
+        if (parsed) {
+          this.tgCallsRemoteSetup = parsed;
+          await this.tryApplyRemoteTgCallsState();
+        }
+        return;
+      }
+
+      if (type === 'NegotiateChannels') {
+        const parsed = parseIncomingNegotiateChannels(msg);
+        if (parsed) {
+          this.tgCallsRemoteChannels = parsed;
+          await this.tryApplyRemoteTgCallsState();
+        }
+        return;
+      }
+
+      if (type === 'Candidates') {
+        const incoming = parseIncomingCandidatesMessage(msg);
+        for (const raw of incoming) {
+          const normalized = this.resolveTgCallsCandidateMid(raw);
+          if (pc.remoteDescription) {
+            await pc.addIceCandidate(normalized).catch(() => {});
+          } else {
+            this.pendingCandidates.push(normalized);
+          }
+        }
+        return;
+      }
     }
 
     if (type === 'MediaState') {
@@ -1834,11 +2039,166 @@ export class WebCallEngine {
     }
   }
 
+  private resolveTgCallsCandidateMid(cand: RTCIceCandidateInit): RTCIceCandidateInit {
+    if (this.tgCallsRemoteMids.length === 0) {
+      return cand;
+    }
+    const rawMid = typeof cand.sdpMid === 'string' ? cand.sdpMid : '';
+    const direct = this.tgCallsRemoteMids.find((m) => m.mid === rawMid);
+    if (direct) {
+      return {
+        candidate: cand.candidate,
+        sdpMid: direct.mid,
+        sdpMLineIndex: direct.mline,
+      };
+    }
+    const byKind =
+      rawMid === 'audio' || rawMid === 'video'
+        ? this.tgCallsRemoteMids.find((m) => m.kind === rawMid)
+        : undefined;
+    if (byKind) {
+      return {
+        candidate: cand.candidate,
+        sdpMid: byKind.mid,
+        sdpMLineIndex: byKind.mline,
+      };
+    }
+    const mline = typeof cand.sdpMLineIndex === 'number' ? cand.sdpMLineIndex : 0;
+    const byMline = this.tgCallsRemoteMids.find((m) => m.mline === mline);
+    if (byMline) {
+      return {
+        candidate: cand.candidate,
+        sdpMid: byMline.mid,
+        sdpMLineIndex: byMline.mline,
+      };
+    }
+    return cand;
+  }
+
+  private async emitTgCallsFromLocalSdp(
+    sdp: string,
+    opts: {
+      exchangeId: number;
+      includeVideo: boolean;
+      setupOverride?: 'actpass' | 'active' | 'passive';
+      flushBufferedCandidates?: boolean;
+    }
+  ): Promise<void> {
+    if (this.disposed || !this.cipher) return;
+    const parsed = parseLocalSdpForTgCalls(sdp, {
+      exchangeId: opts.exchangeId,
+      includeVideo: opts.includeVideo,
+      setupOverride: opts.setupOverride,
+    });
+    if (
+      !parsed.initialSetup.ufrag ||
+      !parsed.initialSetup.pwd ||
+      parsed.initialSetup.fingerprints.length === 0 ||
+      parsed.negotiateChannels.contents.length === 0
+    ) {
+      return;
+    }
+    if (!this.tgCallsLocalInitialSetupSent) {
+      this.tgCallsLocalInitialSetupSent = true;
+      await this.emitEncrypted(
+        parsed.initialSetup as unknown as Record<string, unknown>
+      );
+    }
+    await this.emitEncrypted(
+      parsed.negotiateChannels as unknown as Record<string, unknown>
+    );
+    if (opts.flushBufferedCandidates) {
+      const batch = buildTgCallsCandidatesBatch(this.localIceBuffer);
+      if (batch) {
+        await this.emitEncrypted(batch as unknown as Record<string, unknown>);
+      }
+    }
+  }
+
+  private async tryApplyRemoteTgCallsState(): Promise<void> {
+    const pc = this.pc;
+    const setup = this.tgCallsRemoteSetup;
+    const channels = this.tgCallsRemoteChannels;
+    if (!pc || this.disposed || !setup || !channels) return;
+
+    const signature = [
+      setup.ufrag,
+      setup.pwd,
+      channels.exchangeId,
+      channels.contents.map((c) => `${c['@type']}:${c.ssrc}:${c.mid ?? ''}`).join(','),
+    ].join('|');
+    if (signature === this.tgCallsLastAppliedSignature) {
+      return;
+    }
+
+    const peerSetup = setup.fingerprints[0]?.setup ?? 'actpass';
+    const hasLocalOffer = pc.signalingState === 'have-local-offer';
+    const looksLikeAnswer =
+      hasLocalOffer &&
+      (peerSetup === 'active' ||
+        peerSetup === 'passive' ||
+        (channels.exchangeId !== 0 && channels.exchangeId === this.tgCallsLocalExchangeId));
+
+    if (looksLikeAnswer) {
+      const built = buildRemoteSdpFromTgCalls(setup, channels, {
+        isOffer: false,
+        sessionId: this.tgCallsSessionId,
+        sessionVersion: this.tgCallsSessionVersion++,
+        localOfferMids: this.tgCallsLocalOfferMids,
+      });
+      this.tgCallsRemoteMids = built.mids;
+      await pc.setRemoteDescription({type: 'answer', sdp: built.sdp});
+      this.tgCallsLastAppliedSignature = signature;
+      await this.flushPendingCandidates();
+      this.syncRemoteVideoTracksFromReceivers();
+      this.emitMediaState();
+      return;
+    }
+
+    if (hasLocalOffer) {
+      // Glare resolution: polite peer rolls back local offer and answers remote offer.
+      const polite =
+        !this.isOutgoing ||
+        (channels.exchangeId !== 0 && this.tgCallsLocalExchangeId > channels.exchangeId);
+      if (!polite) {
+        return;
+      }
+      await pc.setLocalDescription({type: 'rollback'}).catch(() => {});
+    }
+
+    const builtOffer = buildRemoteSdpFromTgCalls(setup, channels, {
+      isOffer: true,
+      sessionId: this.tgCallsSessionId,
+      sessionVersion: this.tgCallsSessionVersion++,
+    });
+    this.tgCallsRemoteMids = builtOffer.mids;
+    await pc.setRemoteDescription({type: 'offer', sdp: builtOffer.sdp});
+    this.tgCallsLastAppliedSignature = signature;
+    await this.flushPendingCandidates();
+    this.ensureVideoTransceiverDirectionsForAnswer();
+    const answer = await pc.createAnswer();
+    if (this.disposed) return;
+    await pc.setLocalDescription(answer);
+    this.syncRemoteVideoTracksFromReceivers();
+    if (answer.sdp) {
+      this.lastLocalSdpForTgCalls = answer.sdp;
+      const remoteHasVideo = channels.contents.some((c) => c['@type'] === 'video');
+      await this.emitTgCallsFromLocalSdp(answer.sdp, {
+        exchangeId: channels.exchangeId || this.tgCallsLocalExchangeId,
+        includeVideo: remoteHasVideo || Boolean(this.videoTrack),
+        flushBufferedCandidates: true,
+      });
+    }
+    this.emitMediaState();
+  }
+
   private async flushPendingCandidates(): Promise<void> {
     if (!this.pc || !this.pc.remoteDescription) return;
     const queued = this.pendingCandidates.splice(0);
     for (const c of queued) {
-      await this.pc.addIceCandidate(c).catch(() => {});
+      const normalized =
+        this.peerSignalingMode === 'tgcalls' ? this.resolveTgCallsCandidateMid(c) : c;
+      await this.pc.addIceCandidate(normalized).catch(() => {});
     }
   }
 
@@ -2310,7 +2670,18 @@ export class WebCallEngine {
     this.prevPacketsReceived = 0;
     this.prevPacketsLost = 0;
     this.iceRestartAttempted = false;
-    this.reportedIncompatiblePeer = false;
+    this.clearTgCallsFallbackTimer();
+    this.peerSignalingMode = 'unknown';
+    this.isVideoCallInit = false;
+    this.tgCallsProbeSent = false;
+    this.tgCallsLocalInitialSetupSent = false;
+    this.tgCallsRemoteSetup = null;
+    this.tgCallsRemoteChannels = null;
+    this.tgCallsRemoteMids = [];
+    this.tgCallsLocalOfferMids = [];
+    this.tgCallsLastAppliedSignature = '';
+    this.localIceBuffer = [];
+    this.lastLocalSdpForTgCalls = '';
     this.cipher = null;
     this.videoSender = null;
     this.videoSource = 'none';
